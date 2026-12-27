@@ -1,0 +1,51 @@
+{
+  "manifest_version": 2,
+  "id": "github.bblwan2befat.autonomous-motivation",
+  "version": "1.0.0",
+  "name": "自主动机 (Autonomous Motivation)",
+  "description": "让麦麦从群聊与私聊中提炼并演化自己的双层自主动机（会话局部 + 全局兴趣），通过上下文注入、主动唤醒与自主管理工具形成持续连贯的行为内驱力。",
+  "author": {
+    "name": "BBLwan2befat",
+    "url": "https://github.com/BBLwan2befat"
+  },
+  "license": "GPL-3.0-or-later",
+  "urls": {
+    "repository": "https://github.com/BBLwan2befat/maibot-autonomous-motivation",
+    "homepage": "https://github.com/BBLwan2befat/maibot-autonomous-motivation",
+    "documentation": "https://github.com/BBLwan2befat/maibot-autonomous-motivation/blob/main/README.md",
+    "issues": "https://github.com/BBLwan2befat/maibot-autonomous-motivation/issues"
+  },
+  "changelog": "CHANGELOG.md",
+  "host_application": {
+    "min_version": "1.4.0",
+    "max_version": "1.99.99"
+  },
+  "sdk": {
+    "min_version": "2.20.0",
+    "max_version": "2.99.99"
+  },
+  "dependencies": [],
+  "display": {
+    "icon": {
+      "type": "local",
+      "value": "assets/icon.svg",
+      "fallback": "sparkles",
+      "background": "#1E1B4B"
+    }
+  },
+  "capabilities": [
+    "llm.generate",
+    "chat.get_all_streams",
+    "message.get_recent",
+    "message.build_readable",
+    "maisaka.proactive.trigger",
+    "send.text",
+    "config.get"
+  ],
+  "i18n": {
+    "default_locale": "zh-CN",
+    "supported_locales": [
+      "zh-CN"
+    ]
+  }
+}

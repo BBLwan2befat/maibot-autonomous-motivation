@@ -1,0 +1,811 @@
+{
+  "schema_version": 2,
+  "required_capabilities": [
+    "declarative_basic"
+  ],
+  "workspace_title": "自主动机",
+  "pages": [
+    {
+      "id": "dashboard",
+      "title": "自主动机总览",
+      "description": "查看麦麦从群聊与私聊中生成的局部动机、跨会话全局兴趣及生命周期动态。",
+      "icon": "chart",
+      "auto_refresh": true,
+      "poll_interval_seconds": 15,
+      "queries": {
+        "dashboard": {
+          "api": "webui_dashboard",
+          "version": "1"
+        }
+      },
+      "actions": {
+        "scan_now": {
+          "api": "webui_scan_now",
+          "version": "1"
+        },
+        "tick_now": {
+          "api": "webui_tick_now",
+          "version": "1",
+          "confirmation": "将执行衰减过期、全局兴趣归纳，并可能在满足条件时立即触发主动发言。是否继续？"
+        },
+        "complete_selected": {
+          "api": "webui_complete_motivation",
+          "version": "1",
+          "parameters": {
+            "motivation_id": {
+              "type": "string",
+              "required": true,
+              "max_length": 64
+            }
+          },
+          "arguments": {
+            "motivation_id": {
+              "scope": "selection",
+              "source": "activeRow",
+              "field": "id"
+            }
+          }
+        },
+        "toggle_pause": {
+          "api": "webui_toggle_pause_motivation",
+          "version": "1",
+          "parameters": {
+            "motivation_id": {
+              "type": "string",
+              "required": true,
+              "max_length": 64
+            }
+          },
+          "arguments": {
+            "motivation_id": {
+              "scope": "selection",
+              "source": "activeRow",
+              "field": "id"
+            }
+          }
+        },
+        "trigger_selected": {
+          "api": "webui_trigger_motivation",
+          "version": "1",
+          "parameters": {
+            "motivation_id": {
+              "type": "string",
+              "required": true,
+              "max_length": 64
+            }
+          },
+          "arguments": {
+            "motivation_id": {
+              "scope": "selection",
+              "source": "activeRow",
+              "field": "id"
+            }
+          }
+        },
+        "dismiss_selected": {
+          "api": "webui_dismiss_motivation",
+          "version": "1",
+          "parameters": {
+            "motivation_id": {
+              "type": "string",
+              "required": true,
+              "max_length": 64
+            }
+          },
+          "arguments": {
+            "motivation_id": {
+              "scope": "selection",
+              "source": "activeRow",
+              "field": "id"
+            }
+          },
+          "confirmation": "确认忽略这条自主动机并将其移入归档记录？"
+        },
+        "purge_archived": {
+          "api": "webui_purge_archived",
+          "version": "1",
+          "confirmation": "确认清空所有已完成、过期与已忽略的历史动机？"
+        }
+      },
+      "content": [
+        {
+          "type": "grid",
+          "columns": 4,
+          "children": [
+            {
+              "type": "stat",
+              "label": "活跃局部动机",
+              "value": {
+                "source": "dashboard",
+                "field": "active_session_count"
+              }
+            },
+            {
+              "type": "stat",
+              "label": "活跃全局兴趣",
+              "value": {
+                "source": "dashboard",
+                "field": "active_global_count"
+              }
+            },
+            {
+              "type": "stat",
+              "label": "今日主动唤醒",
+              "value": {
+                "source": "dashboard",
+                "field": "daily_trigger_limit"
+              }
+            },
+            {
+              "type": "stat",
+              "label": "已跟踪聊天流",
+              "value": {
+                "source": "dashboard",
+                "field": "tracked_stream_count"
+              }
+            }
+          ]
+        },
+        {
+          "type": "card",
+          "label": "快捷操作与后台任务状态",
+          "children": [
+            {
+              "type": "text",
+              "value": {
+                "source": "dashboard",
+                "field": "last_job_summary"
+              }
+            },
+            {
+              "type": "grid",
+              "columns": 3,
+              "children": [
+                {
+                  "type": "button",
+                  "label": "立即扫描活跃会话",
+                  "action": "scan_now",
+                  "variant": "primary"
+                },
+                {
+                  "type": "button",
+                  "label": "执行巡检与唤醒评估",
+                  "action": "tick_now",
+                  "variant": "muted"
+                },
+                {
+                  "type": "button",
+                  "label": "清空已归档历史",
+                  "action": "purge_archived",
+                  "variant": "danger"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "type": "tabs",
+          "children": [
+            {
+              "type": "stack",
+              "label": "活跃与暂停动机",
+              "children": [
+                {
+                  "type": "text",
+                  "value": "当前还没有活跃的自主动机。可以等待群聊/私聊自然触发，或点击“立即扫描活跃会话”。",
+                  "when": {
+                    "reference": {
+                      "source": "dashboard",
+                      "field": "active_rows"
+                    },
+                    "operator": "empty"
+                  }
+                },
+                {
+                  "type": "table",
+                  "label": "点击任一行查看详情与操作",
+                  "value": {
+                    "source": "dashboard",
+                    "field": "active_rows"
+                  },
+                  "when": {
+                    "reference": {
+                      "source": "dashboard",
+                      "field": "active_rows"
+                    },
+                    "operator": "not_empty"
+                  },
+                  "selection": "activeRow",
+                  "detail": "activeDetailDialog",
+                  "columns": [
+                    {
+                      "field": "id",
+                      "label": "ID"
+                    },
+                    {
+                      "field": "scope_label",
+                      "label": "作用域"
+                    },
+                    {
+                      "field": "stream_name",
+                      "label": "来源会话"
+                    },
+                    {
+                      "field": "kind_label",
+                      "label": "类型"
+                    },
+                    {
+                      "field": "title",
+                      "label": "标题"
+                    },
+                    {
+                      "field": "intensity_pct",
+                      "label": "强度"
+                    },
+                    {
+                      "field": "urgency_pct",
+                      "label": "紧迫度"
+                    },
+                    {
+                      "field": "proactive_label",
+                      "label": "可主动"
+                    },
+                    {
+                      "field": "proactive_count",
+                      "label": "唤醒次数"
+                    },
+                    {
+                      "field": "status_label",
+                      "label": "状态"
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "type": "stack",
+              "label": "类型分布",
+              "children": [
+                {
+                  "type": "chart",
+                  "label": "当前活跃与暂停动机类型分布",
+                  "chart_type": "bar",
+                  "x": "kind",
+                  "y": "count",
+                  "value": {
+                    "source": "dashboard",
+                    "field": "kind_chart"
+                  }
+                }
+              ]
+            },
+            {
+              "type": "stack",
+              "label": "聊天流活跃度",
+              "children": [
+                {
+                  "type": "table",
+                  "label": "已记录的聊天流状态（stream_id 可用于黑白名单配置）",
+                  "value": {
+                    "source": "dashboard",
+                    "field": "session_rows"
+                  },
+                  "columns": [
+                    {
+                      "field": "stream_name",
+                      "label": "聊天流名称"
+                    },
+                    {
+                      "field": "stream_id",
+                      "label": "Stream ID"
+                    },
+                    {
+                      "field": "chat_type_label",
+                      "label": "类型"
+                    },
+                    {
+                      "field": "platform",
+                      "label": "平台"
+                    },
+                    {
+                      "field": "pending_message_count",
+                      "label": "待提炼消息"
+                    },
+                    {
+                      "field": "last_message_at_text",
+                      "label": "最近消息"
+                    },
+                    {
+                      "field": "last_extracted_at_text",
+                      "label": "上次提炼"
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "type": "stack",
+              "label": "已归档记录",
+              "children": [
+                {
+                  "type": "table",
+                  "value": {
+                    "source": "dashboard",
+                    "field": "archived_rows"
+                  },
+                  "columns": [
+                    {
+                      "field": "id",
+                      "label": "ID"
+                    },
+                    {
+                      "field": "stream_name",
+                      "label": "来源会话"
+                    },
+                    {
+                      "field": "title",
+                      "label": "标题"
+                    },
+                    {
+                      "field": "status_label",
+                      "label": "状态"
+                    },
+                    {
+                      "field": "intensity_pct",
+                      "label": "剩余强度"
+                    },
+                    {
+                      "field": "updated_at_text",
+                      "label": "更新时间"
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "type": "stack",
+              "label": "演化日志",
+              "children": [
+                {
+                  "type": "table",
+                  "value": {
+                    "source": "dashboard",
+                    "field": "event_rows"
+                  },
+                  "columns": [
+                    {
+                      "field": "created_at_text",
+                      "label": "时间"
+                    },
+                    {
+                      "field": "event_type_label",
+                      "label": "事件"
+                    },
+                    {
+                      "field": "actor_label",
+                      "label": "来源"
+                    },
+                    {
+                      "field": "stream_name",
+                      "label": "会话"
+                    },
+                    {
+                      "field": "motivation_title",
+                      "label": "动机标题"
+                    },
+                    {
+                      "field": "detail",
+                      "label": "详情"
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "type": "dialog",
+          "name": "activeDetailDialog",
+          "label": "动机详情与操作",
+          "children": [
+            {
+              "type": "grid",
+              "columns": 2,
+              "children": [
+                {
+                  "type": "text",
+                  "label": "ID",
+                  "value": {
+                    "scope": "selection",
+                    "source": "activeRow",
+                    "field": "id"
+                  }
+                },
+                {
+                  "type": "text",
+                  "label": "来源会话",
+                  "value": {
+                    "scope": "selection",
+                    "source": "activeRow",
+                    "field": "stream_name"
+                  }
+                },
+                {
+                  "type": "text",
+                  "label": "类型",
+                  "value": {
+                    "scope": "selection",
+                    "source": "activeRow",
+                    "field": "kind_label"
+                  }
+                },
+                {
+                  "type": "text",
+                  "label": "状态 / 已唤醒次数",
+                  "value": {
+                    "scope": "selection",
+                    "source": "activeRow",
+                    "field": "status_label"
+                  }
+                },
+                {
+                  "type": "text",
+                  "label": "已主动唤醒次数",
+                  "value": {
+                    "scope": "selection",
+                    "source": "activeRow",
+                    "field": "proactive_count"
+                  }
+                },
+                {
+                  "type": "text",
+                  "label": "被强化提及次数",
+                  "value": {
+                    "scope": "selection",
+                    "source": "activeRow",
+                    "field": "mention_count"
+                  }
+                }
+              ]
+            },
+            {
+              "type": "text",
+              "label": "标题",
+              "value": {
+                "scope": "selection",
+                "source": "activeRow",
+                "field": "title"
+              }
+            },
+            {
+              "type": "text",
+              "label": "内心想法",
+              "value": {
+                "scope": "selection",
+                "source": "activeRow",
+                "field": "content"
+              }
+            },
+            {
+              "type": "text",
+              "label": "触发线索",
+              "value": {
+                "scope": "selection",
+                "source": "activeRow",
+                "field": "trigger_hint"
+              }
+            },
+            {
+              "type": "text",
+              "label": "原文依据",
+              "value": {
+                "scope": "selection",
+                "source": "activeRow",
+                "field": "source_excerpt"
+              }
+            },
+            {
+              "type": "text",
+              "label": "过期时间",
+              "value": {
+                "scope": "selection",
+                "source": "activeRow",
+                "field": "expires_at_text"
+              }
+            },
+            {
+              "type": "grid",
+              "columns": 2,
+              "children": [
+                {
+                  "type": "button",
+                  "label": "立即主动唤醒",
+                  "action": "trigger_selected",
+                  "variant": "primary"
+                },
+                {
+                  "type": "button",
+                  "label": "标记为已完成",
+                  "action": "complete_selected",
+                  "variant": "muted"
+                },
+                {
+                  "type": "button",
+                  "label": "暂停 / 恢复",
+                  "action": "toggle_pause",
+                  "variant": "muted"
+                },
+                {
+                  "type": "button",
+                  "label": "忽略动机",
+                  "action": "dismiss_selected",
+                  "variant": "danger"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "manage",
+      "title": "手动创建与维护",
+      "description": "手动为麦麦添加一条全局兴趣或指定会话的局部动机。",
+      "icon": "puzzle",
+      "queries": {
+        "dashboard": {
+          "api": "webui_dashboard",
+          "version": "1"
+        }
+      },
+      "actions": {
+        "create": {
+          "api": "webui_create_motivation",
+          "version": "1",
+          "parameters": {
+            "scope": {
+              "type": "string",
+              "required": true,
+              "choices": [
+                "global",
+                "session"
+              ]
+            },
+            "stream_name_query": {
+              "type": "string",
+              "required": false,
+              "max_length": 120
+            },
+            "title": {
+              "type": "string",
+              "required": true,
+              "max_length": 80
+            },
+            "content": {
+              "type": "string",
+              "required": true,
+              "max_length": 400
+            },
+            "kind": {
+              "type": "string",
+              "required": true,
+              "choices": [
+                "curiosity",
+                "social_followup",
+                "topic_share",
+                "personal_goal",
+                "playful_impulse"
+              ]
+            },
+            "trigger_hint": {
+              "type": "string",
+              "required": false,
+              "max_length": 200
+            },
+            "intensity_pct": {
+              "type": "string",
+              "required": true,
+              "choices": [
+                "40",
+                "55",
+                "70",
+                "85"
+              ]
+            },
+            "urgency_pct": {
+              "type": "string",
+              "required": true,
+              "choices": [
+                "20",
+                "40",
+                "60",
+                "80"
+              ]
+            },
+            "proactive_ready": {
+              "type": "boolean",
+              "required": true
+            }
+          }
+        }
+      },
+      "content": [
+        {
+          "type": "card",
+          "label": "新建自主动机",
+          "children": [
+            {
+              "type": "grid",
+              "columns": 2,
+              "children": [
+                {
+                  "type": "select",
+                  "name": "scope",
+                  "label": "作用域",
+                  "value": "global",
+                  "options": [
+                    {
+                      "label": "全局兴趣（跨会话）",
+                      "value": "global"
+                    },
+                    {
+                      "label": "会话局部（需填写目标名称）",
+                      "value": "session"
+                    }
+                  ]
+                },
+                {
+                  "type": "input",
+                  "name": "stream_name_query",
+                  "label": "目标群名、私聊昵称或 stream_id（局部必填）",
+                  "value": ""
+                },
+                {
+                  "type": "input",
+                  "name": "title",
+                  "label": "动机标题",
+                  "value": ""
+                },
+                {
+                  "type": "select",
+                  "name": "kind",
+                  "label": "动机类型",
+                  "value": "curiosity",
+                  "options": [
+                    {
+                      "label": "好奇追问",
+                      "value": "curiosity"
+                    },
+                    {
+                      "label": "关系跟进",
+                      "value": "social_followup"
+                    },
+                    {
+                      "label": "话题分享",
+                      "value": "topic_share"
+                    },
+                    {
+                      "label": "个人目标",
+                      "value": "personal_goal"
+                    },
+                    {
+                      "label": "玩心冲动",
+                      "value": "playful_impulse"
+                    }
+                  ]
+                },
+                {
+                  "type": "select",
+                  "name": "intensity_pct",
+                  "label": "初始强度",
+                  "value": "70",
+                  "options": [
+                    {
+                      "label": "40%（轻微念头）",
+                      "value": "40"
+                    },
+                    {
+                      "label": "55%（一般关注）",
+                      "value": "55"
+                    },
+                    {
+                      "label": "70%（强烈想法）",
+                      "value": "70"
+                    },
+                    {
+                      "label": "85%（非常在意）",
+                      "value": "85"
+                    }
+                  ]
+                },
+                {
+                  "type": "select",
+                  "name": "urgency_pct",
+                  "label": "紧迫度",
+                  "value": "40",
+                  "options": [
+                    {
+                      "label": "20%（随缘提起）",
+                      "value": "20"
+                    },
+                    {
+                      "label": "40%（适时跟进）",
+                      "value": "40"
+                    },
+                    {
+                      "label": "60%（比较想聊）",
+                      "value": "60"
+                    },
+                    {
+                      "label": "80%（很想马上问）",
+                      "value": "80"
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "type": "input",
+              "name": "content",
+              "label": "内心想法描述",
+              "value": ""
+            },
+            {
+              "type": "input",
+              "name": "trigger_hint",
+              "label": "触发线索（可选）",
+              "value": ""
+            },
+            {
+              "type": "switch",
+              "name": "proactive_ready",
+              "label": "允许在安静后主动唤醒发言（仅局部动机生效）",
+              "value": false
+            },
+            {
+              "type": "button",
+              "label": "创建动机",
+              "action": "create",
+              "variant": "primary"
+            }
+          ]
+        },
+        {
+          "type": "card",
+          "label": "当前已跟踪的聊天流参考",
+          "children": [
+            {
+              "type": "table",
+              "value": {
+                "source": "dashboard",
+                "field": "session_rows"
+              },
+              "columns": [
+                {
+                  "field": "stream_name",
+                  "label": "聊天流名称"
+                },
+                {
+                  "field": "stream_id",
+                  "label": "Stream ID"
+                },
+                {
+                  "field": "chat_type_label",
+                  "label": "类型"
+                },
+                {
+                  "field": "pending_message_count",
+                  "label": "待提炼消息"
+                },
+                {
+                  "field": "last_message_at_text",
+                  "label": "最近消息"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}
