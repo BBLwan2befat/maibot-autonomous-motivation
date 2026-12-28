@@ -10,11 +10,14 @@ from src.llm_models.payload_content.context_item import (
     UserMessageItem,
 )
 from src.llm_models.payload_content.context_protocol import ContextProtocolMode
+from src.plugin_runtime.component_query import ComponentQueryService
+from src.plugin_runtime.host.component_registry import ComponentRegistry
 from src.plugin_runtime.hook_payloads import deserialize_prompt_items, serialize_prompt_items
 from src.plugin_runtime.runner.manifest_validator import ManifestValidator
 from src.plugin_runtime.webui_schema import load_webui_extension
 
 from plugins.autonomous_motivation.models import Motivation
+from plugins.autonomous_motivation.plugin import PLUGIN_ID, AutonomousMotivationPlugin
 from plugins.autonomous_motivation.prompt_builder import (
     build_planner_motivation_block,
     inject_motivation_into_planner_items,
@@ -28,6 +31,7 @@ def test_real_manifest_loader_and_webui_schema_v2() -> None:
     manifest = validator.load_from_plugin_path(PLUGIN_ROOT)
     assert manifest is not None, validator.errors
     assert manifest.id == "github.bblwan2befat.autonomous-motivation"
+    assert manifest.version == "1.0.1"
     assert manifest.license == "GPL-3.0-or-later"
     assert (PLUGIN_ROOT / "LICENSE").is_file()
     assert manifest.capabilities == [
@@ -95,3 +99,23 @@ def test_planner_injection_preserves_original_items_and_is_deterministic() -> No
     assert restored[0] is original_tail
     assert restored[1].meta.item_id.startswith("autonomous_motivation:")
     assert "<autonomous_motivations>" in "".join(p.text for p in restored[1].parts)  # type: ignore[union-attr]
+
+
+def test_motivation_command_registers_operator_permission() -> None:
+    info = getattr(AutonomousMotivationPlugin.handle_motivation_command, "__maibot_component_info__", None)
+    assert info is not None
+    assert info.name == "motivation"
+    assert info.metadata.get("permission") == "operator"
+
+    registry = ComponentRegistry()
+    metadata = dict(info.metadata)
+    metadata["description"] = info.description
+    metadata["command_pattern"] = info.command_pattern
+    metadata["aliases"] = list(info.aliases)
+    registry.register_component("motivation", "COMMAND", PLUGIN_ID, metadata)
+
+    match = registry.find_command_by_text("/motivation list")
+    assert match is not None
+    entry, _ = match
+    command_info = ComponentQueryService._build_command_info(entry)
+    assert command_info.permission == "operator"

@@ -15,12 +15,16 @@ from plugins.autonomous_motivation.scheduler import is_in_quiet_hours
 
 
 class _FakeConfigCap:
+    def __init__(self) -> None:
+        self.values: Dict[str, Any] = {
+            "bot.nickname": "麦麦",
+            "personality.personality": "好奇心强、温柔活泼",
+            "plugin.permission": ["qq:admin"],
+            "plugin.command_permissions": {},
+        }
+
     async def get(self, key: str, default: Any = None) -> Any:
-        if key == "bot.nickname":
-            return "麦麦"
-        if key == "personality.personality":
-            return "好奇心强、温柔活泼"
-        return default
+        return self.values.get(key, default)
 
 
 class _FakeSendCap:
@@ -78,6 +82,13 @@ class _FakeChatCap:
                 "chat_type": "private",
                 "platform": "qq",
             },
+            {
+                "session_id": "p_alice",
+                "user_nickname": "爱丽丝",
+                "is_group_session": False,
+                "chat_type": "private",
+                "platform": "qq",
+            },
         ]
 
 
@@ -97,8 +108,12 @@ class _FakeMessageCap:
 
 
 class _FakeLLMCap:
+    def __init__(self) -> None:
+        self.call_count = 0
+
     async def generate(self, prompt: str, **kwargs: Any) -> Dict[str, Any]:
         del prompt, kwargs
+        self.call_count += 1
         return {
             "success": True,
             "response": json.dumps(
@@ -206,6 +221,8 @@ async def test_full_plugin_lifecycle_commands_isolation_and_webui_jobs(tmp_path:
 
         ok_cross, msg_cross, _ = await plugin.handle_motivation_command(
             stream_id="g_coffee",
+            platform="qq",
+            user_id="admin",
             matched_groups={"subcmd": f"done {secret_id}"},
         )
         assert ok_cross is False
@@ -213,6 +230,8 @@ async def test_full_plugin_lifecycle_commands_isolation_and_webui_jobs(tmp_path:
 
         ok_trigger_cross, msg_trigger_cross, _ = await plugin.handle_motivation_command(
             stream_id="g_coffee",
+            platform="qq",
+            user_id="admin",
             matched_groups={"subcmd": f"trigger {secret_id}"},
         )
         assert ok_trigger_cross is False
@@ -235,9 +254,11 @@ async def test_full_plugin_lifecycle_commands_isolation_and_webui_jobs(tmp_path:
             await plugin.webui_toggle_pause_motivation(mid)
         await store.async_set_status(mid, "active", actor="user")
 
-        # 5. 支持按列表序号操作 /motivation done 1
+        # 5. 支持按列表序号操作 /motivation done 1（仅限管理员 operator）
         ok_list, cmd_text, _ = await plugin.handle_motivation_command(
             stream_id="g_coffee",
+            platform="qq",
+            user_id="admin",
             matched_groups={"subcmd": "list"},
         )
         assert ok_list is True
@@ -246,6 +267,8 @@ async def test_full_plugin_lifecycle_commands_isolation_and_webui_jobs(tmp_path:
 
         ok_done, done_text, _ = await plugin.handle_motivation_command(
             stream_id="g_coffee",
+            platform="qq",
+            user_id="admin",
             matched_groups={"subcmd": "done 1"},
         )
         assert ok_done is True
@@ -269,10 +292,12 @@ async def test_full_plugin_lifecycle_commands_isolation_and_webui_jobs(tmp_path:
 
 
 @pytest.mark.asyncio
-async def test_balanced_privacy_mode_and_cross_session_targeting(tmp_path: Path) -> None:
+async def test_default_strict_isolation_and_opt_in_cross_session_targeting(tmp_path: Path) -> None:
     plugin = AutonomousMotivationPlugin()
     cfg = AutonomousMotivationConfig()
     cfg.lifecycle.tick_interval_seconds = 3600
+    assert cfg.scope.allow_cross_session_targeting is False
+    assert cfg.scope.allow_private_to_global is False
     plugin.set_plugin_config(cfg.model_dump(mode="python"))
     ctx = _FakeCtx(tmp_path / "data")
     noon_ts = datetime(2026, 12, 27, 14, 0, 0).timestamp()
@@ -283,15 +308,97 @@ async def test_balanced_privacy_mode_and_cross_session_targeting(tmp_path: Path)
 
     await plugin.on_load()
     try:
-        # 1. 群聊列表隐藏私聊，私聊列表可见群聊
-        group_listed = await plugin.tool_list_motivations(stream_id="g_coffee")
-        assert "g_cabin" in {item["stream_id"] for item in group_listed["available_streams"]}
-        assert "p_master" not in {item["stream_id"] for item in group_listed["available_streams"]}
-
+        # 1. 默认严格隔离：私聊 A 看不到私聊 B 也看不到群聊；群聊 A 看不到群聊 B 与私聊
         private_listed = await plugin.tool_list_motivations(stream_id="p_master")
-        assert "g_cabin" in {item["stream_id"] for item in private_listed["available_streams"]}
+        assert {item["stream_id"] for item in private_listed["available_streams"]} == {"p_master"}
 
-        # 2. 平衡模式：私聊直接写全局池被阻止；群聊写全局池带 proactive_ready=True 返回 warning
+        group_listed = await plugin.tool_list_motivations(stream_id="g_coffee")
+        assert {item["stream_id"] for item in group_listed["available_streams"]} == {"g_coffee"}
+
+        # 私聊 B 的既有动机：私聊 A 不能跨会话修改
+        alice_mot = await plugin.tool_manage_motivation(
+            action="create",
+            stream_id="p_alice",
+            title="爱丽丝的私聊秘密",
+            content="仅限爱丽丝",
+            kind="social_followup",
+        )
+        assert alice_mot["success"] is True
+        alice_mid = alice_mot["motivation"]["id"]
+
+        denied_p_to_p_create = await plugin.tool_manage_motivation(
+            action="create",
+            stream_id="p_master",
+            target_stream="爱丽丝",
+            title="越权注入私聊B",
+            content="不应成功",
+            proactive_ready=True,
+        )
+        assert denied_p_to_p_create["success"] is False
+        assert "p_alice" not in json.dumps(denied_p_to_p_create, ensure_ascii=False)
+        assert "爱丽丝的私聊" not in json.dumps(denied_p_to_p_create, ensure_ascii=False)
+
+        denied_p_to_p_update = await plugin.tool_manage_motivation(
+            action="update",
+            stream_id="p_master",
+            motivation_id=alice_mid,
+            target_stream="p_alice",
+            title="篡改",
+        )
+        assert denied_p_to_p_update["success"] is False
+
+        # 默认关闭跨会话定向时，私聊 A 与群聊 A 也不能向其他群聊创建或修改局部动机
+        denied_p_to_g = await plugin.tool_manage_motivation(
+            action="create",
+            stream_id="p_master",
+            target_stream="数据小兽小屋",
+            title="默认禁止跨群",
+            content="不应成功",
+            proactive_ready=True,
+        )
+        assert denied_p_to_g["success"] is False
+        assert "g_cabin" not in json.dumps(denied_p_to_g, ensure_ascii=False)
+
+        cabin_mot = await plugin.tool_manage_motivation(
+            action="create",
+            stream_id="g_cabin",
+            title="小屋话题",
+            content="小屋内局部动机",
+        )
+        cabin_mid = cabin_mot["motivation"]["id"]
+        denied_g_to_g = await plugin.tool_manage_motivation(
+            action="pause",
+            stream_id="g_coffee",
+            motivation_id=cabin_mid,
+            target_stream="g_cabin",
+        )
+        assert denied_g_to_g["success"] is False
+
+        # WebUI 管理员创建入口不受 LLM 工具跨会话限制影响（群聊与私聊均可创建）
+        webui_group_res = await plugin.webui_create_motivation(
+            scope="session",
+            stream_name_query="数据小兽小屋",
+            title="管理员建群聊动机",
+            content="来自 WebUI",
+            kind="curiosity",
+            intensity_pct="70",
+            urgency_pct="40",
+            proactive_ready=False,
+        )
+        assert webui_group_res["created"] is True
+        webui_priv_res = await plugin.webui_create_motivation(
+            scope="session",
+            stream_name_query="爱丽丝",
+            title="管理员建私聊动机",
+            content="来自 WebUI",
+            kind="social_followup",
+            intensity_pct="70",
+            urgency_pct="40",
+            proactive_ready=False,
+        )
+        assert webui_priv_res["created"] is True
+
+        # 2. 平衡模式全局写入与修改校验：私聊不能创建或修改全局动机，群聊可以
         private_global_denied = await plugin.tool_manage_motivation(
             action="create",
             stream_id="p_master",
@@ -314,29 +421,90 @@ async def test_balanced_privacy_mode_and_cross_session_targeting(tmp_path: Path)
         assert group_global_warn["success"] is True
         assert group_global_warn["motivation"]["proactive_ready"] is False
         assert "warning" in group_global_warn
+        global_mid = group_global_warn["motivation"]["id"]
 
-        # 3. 模糊关键词返回候选，群聊指向私聊被拒
-        ambiguous_res = await plugin.tool_manage_motivation(
+        for op in ("update", "complete", "pause", "resume", "dismiss"):
+            res = await plugin.tool_manage_motivation(
+                action=op,
+                stream_id="p_master",
+                motivation_id=global_mid,
+                title="试图修改全局",
+            )
+            assert res["success"] is False, op
+            assert "allow_private_to_global" in res["error"]
+
+        # 3. 未知会话 fail-closed：不可识别为群聊，禁止创建或修改局部/全局动机
+        assert await plugin._resolve_stream_info("unknown_xyz") == ("未知会话", "unknown")
+        unknown_list = await plugin.tool_list_motivations(stream_id="unknown_xyz")
+        assert unknown_list["session_motivations"] == []
+        assert unknown_list["global_motivations"] == []
+        assert unknown_list["available_streams"] == []
+        assert (
+            await plugin.tool_manage_motivation(
+                action="create",
+                stream_id="unknown_xyz",
+                scope="session",
+                title="未知会话局部",
+                content="应被拒绝",
+            )
+        )["success"] is False
+        assert (
+            await plugin.tool_manage_motivation(
+                action="create",
+                stream_id="unknown_xyz",
+                scope="global",
+                title="未知会话全局",
+                content="应被拒绝",
+            )
+        )["success"] is False
+        assert (
+            await plugin.tool_manage_motivation(
+                action="dismiss",
+                stream_id="unknown_xyz",
+                motivation_id=global_mid,
+            )
+        )["success"] is False
+        assert (
+            await plugin.tool_manage_motivation(
+                action="dismiss",
+                stream_id="",
+                motivation_id=alice_mid,
+            )
+        )["success"] is False
+        assert (
+            await plugin.tool_manage_motivation(
+                action="dismiss",
+                stream_id="",
+                motivation_id=global_mid,
+            )
+        )["success"] is False
+
+        # 4. 显式开启跨会话定向 + 白名单：即便把 p_alice 写进白名单，也严禁暴露/操作私聊 B
+        cfg.scope.allow_cross_session_targeting = True
+        cfg.scope.cross_session_target_stream_ids = ["g_cabin", "p_alice"]
+        plugin.set_plugin_config(cfg.model_dump(mode="python"))
+
+        whitelisted_listed = await plugin.tool_list_motivations(stream_id="p_master")
+        assert {item["stream_id"] for item in whitelisted_listed["available_streams"]} == {"p_master", "g_cabin"}
+
+        still_denied_p_to_p = await plugin.tool_manage_motivation(
             action="create",
             stream_id="p_master",
-            target_stream="小屋",
-            title="找烬炎要头衔",
-            content="去小屋问问能不能挂头衔",
-            proactive_ready=True,
+            target_stream="p_alice",
+            title="仍然禁止私聊B",
+            content="绝不放行",
         )
-        assert ambiguous_res["success"] is False
-        assert len(ambiguous_res["candidates"]) == 2
+        assert still_denied_p_to_p["success"] is False
 
-        denied_group_to_private = await plugin.tool_manage_motivation(
+        non_whitelisted_group = await plugin.tool_manage_motivation(
             action="create",
-            stream_id="g_coffee",
-            target_stream="主人",
-            title="越权",
-            content="不行",
+            stream_id="p_master",
+            target_stream="海灵秘密小屋",
+            title="不在白名单的群",
+            content="应被拒绝",
         )
-        assert denied_group_to_private["success"] is False
+        assert non_whitelisted_group["success"] is False
 
-        # 4. 平衡模式：私聊仍可通过 target_stream 显式定向到允许的群聊并触发主动唤醒
         targeted_res = await plugin.tool_manage_motivation(
             action="create",
             stream_id="p_master",
@@ -359,5 +527,123 @@ async def test_balanced_privacy_mode_and_cross_session_targeting(tmp_path: Path)
         assert tick_res["proactive_triggered"] is not None
         assert tick_res["proactive_triggered"]["stream_name"] == "数据小兽小屋"
         assert ctx.maisaka.proactive.triggers[0]["stream_id"] == "g_cabin"
+
+        # 5. 清空跨群白名单后，模糊关键词返回候选，但仍禁止群聊指向私聊
+        cfg.scope.cross_session_target_stream_ids = []
+        plugin.set_plugin_config(cfg.model_dump(mode="python"))
+
+        ambiguous_res = await plugin.tool_manage_motivation(
+            action="create",
+            stream_id="p_master",
+            target_stream="小屋",
+            title="找烬炎要头衔",
+            content="去小屋问问能不能挂头衔",
+            proactive_ready=True,
+        )
+        assert ambiguous_res["success"] is False
+        assert len(ambiguous_res["candidates"]) == 2
+
+        denied_group_to_private = await plugin.tool_manage_motivation(
+            action="create",
+            stream_id="g_coffee",
+            target_stream="主人",
+            title="越权",
+            content="不行",
+        )
+        assert denied_group_to_private["success"] is False
+    finally:
+        await plugin.on_unload()
+
+
+@pytest.mark.asyncio
+async def test_non_operator_command_rejection_and_proactive_disabled_guard(tmp_path: Path) -> None:
+    plugin = AutonomousMotivationPlugin()
+    cfg = AutonomousMotivationConfig()
+    cfg.lifecycle.tick_interval_seconds = 3600
+    plugin.set_plugin_config(cfg.model_dump(mode="python"))
+    ctx = _FakeCtx(tmp_path / "data")
+    plugin._set_context(ctx)  # type: ignore[arg-type]
+
+    await plugin.on_load()
+    try:
+        global_res = await plugin.tool_manage_motivation(
+            action="create",
+            stream_id="g_coffee",
+            scope="global",
+            title="全局兴趣保护测试",
+            content="不应被普通用户修改",
+        )
+        global_id = global_res["motivation"]["id"]
+
+        session_res = await plugin.tool_manage_motivation(
+            action="create",
+            stream_id="g_coffee",
+            scope="session",
+            title="群聊动机测试",
+            content="不应被普通用户触发",
+            intensity=0.90,
+            urgency=0.80,
+            proactive_ready=True,
+        )
+        session_mid = session_res["motivation"]["id"]
+
+        # 普通用户调用所有敏感子命令均应被拒绝，且不得修改状态、不得触发唤醒或 LLM
+        for subcmd in (
+            "list",
+            f"done {global_id}",
+            f"pause {global_id}",
+            f"ignore {global_id}",
+            f"trigger {session_mid}",
+            "generate",
+        ):
+            ok, reply, intercept = await plugin.handle_motivation_command(
+                stream_id="g_coffee",
+                platform="qq",
+                user_id="normal_user",
+                is_local_operator=False,
+                matched_groups={"subcmd": subcmd},
+            )
+            assert ok is False, subcmd
+            assert intercept is True, subcmd
+            assert "权限" in reply, subcmd
+
+        # 插件代投递消息即使伪装为管理员也必须被拒绝
+        ok_relay, _, _ = await plugin.handle_motivation_command(
+            stream_id="g_coffee",
+            platform="qq",
+            user_id="admin",
+            is_local_operator=False,
+            message={
+                "platform": "qq",
+                "message_info": {
+                    "user_info": {"user_id": "admin"},
+                    "additional_config": {"relayed_by_plugin": "pet"},
+                },
+            },
+            matched_groups={"subcmd": f"ignore {global_id}"},
+        )
+        assert ok_relay is False
+
+        store = plugin._require_store()
+        global_after = await store.async_get_motivation(global_id)
+        assert global_after is not None and global_after.status == "active"
+        assert ctx.maisaka.proactive.triggers == []
+        assert ctx.llm.call_count == 0
+
+        # proactive.enabled=False 时，manual=True 也必须拒绝投递
+        cfg.proactive.enabled = False
+        plugin.set_plugin_config(cfg.model_dump(mode="python"))
+        with pytest.raises(ValueError, match="未启用"):
+            await plugin._require_scheduler().trigger_motivation(session_mid, actor="command", manual=True)
+        assert ctx.maisaka.proactive.triggers == []
+
+        # 本地操作员不受 qq:admin 列表限制，可以正常执行
+        ok_local, local_text, _ = await plugin.handle_motivation_command(
+            stream_id="g_coffee",
+            is_local_operator=True,
+            matched_groups={"subcmd": "list"},
+        )
+        assert ok_local is True
+        assert global_id in local_text
     finally:
         await plugin.on_unload()

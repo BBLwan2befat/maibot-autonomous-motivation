@@ -9,10 +9,10 @@
 
 ## 核心特性
 
-1. **双层作用域与平衡隐私边界**
+1. **双层作用域与严格隐私边界**
    - **会话局部动机 (`session`)**：严格绑定真实 `stream_id`（群聊或私聊），展示可读群名或“xxx的私聊”。
-   - **全局兴趣动机 (`global`)**：跨会话沉淀麦麦的长期兴趣；默认 `allow_private_to_global = false`，私聊内容不会通过提炼、归纳或工具直接写入全局池。
-   - **跨会话定向 (`target_stream`)**：在私聊中聊到想在某个群说的话时，可通过 `list_autonomous_motivations` 查看 `available_streams`，再以 `scope="session"` + `target_stream` 定向创建目标群的局部动机（群聊上下文中自动隐藏其他私聊，防隐私泄露）。
+   - **全局兴趣动机 (`global`)**：跨会话沉淀麦麦的长期兴趣；默认 `allow_private_to_global = false`，私聊内容不会通过提炼、归纳或工具直接创建或修改全局池。
+   - **严格会话隔离与可选跨群定向 (`target_stream`)**：默认 `allow_cross_session_targeting = false`，LLM 工具仅可见、可操作当前会话；即便管理员显式开启 `allow_cross_session_targeting`（建议同时配置 `cross_session_target_stream_ids` 白名单），也**严禁**任何会话枚举或操作其他用户的私聊。WebUI 管理员页面不受该限制影响。
 
 2. **高可靠全链路融合**
    - **观察 Hook**（`chat.receive.after_process` / `send_service.after_send`）：异步记录消息活跃度与麦麦发言时间；按会话加锁 + 消息水位原子提交，防止并行提炼丢失新消息。
@@ -35,7 +35,9 @@
 | 配置项 | 默认值 | 说明 |
 | :--- | :--- | :--- |
 | `plugin.enabled` | `true` | 插件总开关 |
-| `scope.allow_private_to_global` | `false` | 是否允许私聊内容写入全局兴趣池（建议保持关闭） |
+| `scope.allow_private_to_global` | `false` | 是否允许私聊内容沉淀、写入或修改全局兴趣池（建议保持关闭） |
+| `scope.allow_cross_session_targeting` | `false` | 是否允许 LLM 工具通过 `target_stream` 跨会话枚举或操作其他群聊（即便开启也严禁暴露或操作其他用户的私聊） |
+| `scope.cross_session_target_stream_ids` | `[]` | 开启跨会话定向后允许的目标群聊 `stream_id` 白名单（留空表示允许所有未禁用群聊，建议显式填写） |
 | `scope.allowed_stream_ids` / `blocked_stream_ids` | `[]` | 真实 `stream_id` 白/黑名单（可在 WebUI「聊天流活跃度」表格复制） |
 | `extraction.message_threshold` | `12` | 累计多少条新消息触发异步提炼 |
 | `extraction.min_extract_interval_seconds` | `300` | 同一会话两次提炼最小冷却秒数 |
@@ -55,7 +57,7 @@
 
 ## 聊天命令
 
-命令仅作用于当前会话（以及支持状态管理的全局兴趣），**禁止跨会话读取标题、修改状态或触发唤醒**。序号来自 `/motivation list` 的编号：
+`/motivation`（`/动机`）命令已声明 `permission="operator"`，并在插件内叠加纵深权限校验（仅允许本地操作员、`plugin.permission` 管理员或 `command_permissions` 中 `allow_users` 显式授权的用户，且拒绝插件代投递消息）。命令仅作用于当前会话（以及管理员可管理的全局兴趣），**禁止跨会话读取标题、修改状态或触发唤醒**。序号来自 `/motivation list` 的编号：
 
 - `/motivation list`（或 `/动机`）：查看当前会话与全局动机
 - `/motivation generate`：立即从当前聊天流提炼动机

@@ -2,6 +2,15 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 风格记录变更。
 
+## [1.0.1] - 2026-12-28
+
+### 安全与权限修复
+- **严控跨会话可见性与定向操作**：新增 `scope.allow_cross_session_targeting`（默认 `false`）与 `scope.cross_session_target_stream_ids` 白名单。默认情况下 LLM 工具 `list_autonomous_motivations` 与 `manage_autonomous_motivation` 仅可见与可操作当前会话；即便显式开启跨会话定向，也**严禁**任何会话枚举、创建或修改其他用户的私聊。WebUI 管理员创建入口保持完整可见性。
+- **Fail-closed 会话识别与全局修改校验**：`_resolve_stream_info` 未命中时不再回退为 `"group"`，改为返回 `"unknown"`；`tool_manage_motivation` 在创建及修改（`update`/`complete`/`pause`/`dismiss`/`resume`）全局兴趣动机时统一执行 `_check_global_mutation_allowed` 校验；`extractor.py` 在未知会话类型时拒绝提炼。
+- **`/motivation` 命令仅限管理员（operator）**：在 `@Command("motivation", ...)` 声明 `permission="operator"`，并在处理函数入口新增 `_is_command_operator` 插件侧纵深防御校验（校验 `plugin.permission` 与 `command_permissions.<plugin>.motivation.allow_users`，拒绝 `relayed_by_plugin` 代投递消息）。
+- **冷却与开关守卫加固**：`extractor.py` 在 `force=False` 路径下直接强制执行 `min_extract_interval_seconds` 冷却；`scheduler.py` 的 `trigger_motivation` 在 `manual=True` 与自动路径均校验 `proactive.enabled`。
+- 同步将 `plugin.config_version` 升级至 `1.0.1` 并补充完整安全边界单元测试与宿主契约测试。
+
 ## [1.0.0] - 2026-12-27
 
 ### 主要功能

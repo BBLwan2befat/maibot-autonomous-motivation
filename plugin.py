@@ -94,6 +94,25 @@ def _short_text(text: str, max_len: int = 60) -> str:
     return cleaned[: max_len - 1].rstrip() + "…"
 
 
+def _normalize_scoped_user_ids(raw_entries: Any) -> set[str]:
+    """将 platform:user_id 列表规范化为集合（仅平台前缀转小写，保留 user_id 大小写）。"""
+    if not isinstance(raw_entries, (list, tuple, set)):
+        return set()
+    normalized: set[str] = set()
+    for entry in raw_entries:
+        if not isinstance(entry, str):
+            continue
+        text = entry.strip()
+        if ":" not in text:
+            continue
+        platform_part, _, user_part = text.partition(":")
+        platform_clean = platform_part.strip().lower()
+        user_clean = user_part.strip()
+        if platform_clean and user_clean:
+            normalized.add(f"{platform_clean}:{user_clean}")
+    return normalized
+
+
 class AutonomousMotivationPlugin(MaiBotPlugin):
     """麦麦自主动机插件。"""
 
@@ -202,23 +221,63 @@ class AutonomousMotivationPlugin(MaiBotPlugin):
                 )
                 self._stream_meta[sid] = (name, chat_type)
                 return name, chat_type
-        return "未知会话", "group"
+        return "未知会话", "unknown"
 
     async def _get_caller_chat_type(self, stream_id: str) -> str:
         if not stream_id:
-            return ""
+            return "unknown"
         if stream_id in self._stream_meta:
             return self._stream_meta[stream_id][1]
         _, chat_type = await self._resolve_stream_info(stream_id)
         return chat_type
+
+    def _is_cross_session_target_allowed(
+        self,
+        sid: str,
+        ctype: str,
+        *,
+        caller_stream_id: str,
+        caller_chat_type: str,
+    ) -> bool:
+        """判定调用方会话是否允许可见或定向操作目标聊天流（fail-closed）。"""
+        if not sid or sid == GLOBAL_STREAM_ID or not self._is_stream_allowed(sid, ctype):
+            return False
+        if not caller_stream_id or caller_chat_type not in {"group", "private"}:
+            return False
+        if sid == caller_stream_id:
+            return ctype == caller_chat_type
+        # 严禁任何会话跨会话枚举或操作其他用户的私聊。
+        if ctype != "group":
+            return False
+        cfg = self._cfg()
+        if not cfg.scope.allow_cross_session_targeting:
+            return False
+        whitelist = {item.strip() for item in cfg.scope.cross_session_target_stream_ids if item.strip()}
+        if whitelist and sid not in whitelist:
+            return False
+        return True
+
+    def _check_global_mutation_allowed(self, stream_id: str, caller_chat_type: str) -> Optional[str]:
+        """校验调用方是否允许创建或修改全局兴趣动机；不允许时返回拒绝原因。"""
+        cfg = self._cfg()
+        if not cfg.scope.enable_global:
+            return "全局兴趣池当前未启用"
+        if not stream_id or caller_chat_type not in {"group", "private"}:
+            return "无法确认当前会话来源，出于安全保护禁止写入或修改全局兴趣池。"
+        if not self._is_stream_allowed(stream_id, caller_chat_type):
+            return "当前聊天流已被禁用或不在白名单中，禁止操作全局兴趣池。"
+        if caller_chat_type == "private" and not cfg.scope.allow_private_to_global:
+            return "出于隐私保护，当前未开启 allow_private_to_global，禁止从私聊直接写入或修改全局兴趣池。"
+        return None
 
     async def _list_available_streams(
         self,
         *,
         caller_stream_id: str = "",
         caller_chat_type: str = "",
+        allow_all_for_admin: bool = False,
     ) -> List[Dict[str, Any]]:
-        """列出当前允许访问的真实聊天流，并在群聊上下文中隐藏其他私聊以保护隐私。"""
+        """列出当前调用方允许访问的真实聊天流；非管理员路径默认仅允许当前会话且严禁暴露其他私聊。"""
         merged: Dict[str, Dict[str, Any]] = {}
 
         def _upsert(sid: str, sname: str, ctype: str, platform: str) -> None:
@@ -226,9 +285,14 @@ class AutonomousMotivationPlugin(MaiBotPlugin):
                 return
             if not self._is_stream_allowed(sid, ctype):
                 return
-            if caller_chat_type == "group" and ctype == "private" and sid != caller_stream_id:
-                return
             self._stream_meta[sid] = (sname, ctype)
+            if not allow_all_for_admin and not self._is_cross_session_target_allowed(
+                sid,
+                ctype,
+                caller_stream_id=caller_stream_id,
+                caller_chat_type=caller_chat_type,
+            ):
+                return
             existing = merged.get(sid)
             if existing is None:
                 merged[sid] = {
@@ -236,7 +300,7 @@ class AutonomousMotivationPlugin(MaiBotPlugin):
                     "stream_name": sname,
                     "chat_type": ctype,
                     "platform": platform,
-                    "is_current": sid == caller_stream_id,
+                    "is_current": bool(caller_stream_id and sid == caller_stream_id),
                 }
             elif not existing["platform"] and platform:
                 existing["platform"] = platform
@@ -281,6 +345,7 @@ class AutonomousMotivationPlugin(MaiBotPlugin):
         *,
         caller_stream_id: str = "",
         caller_chat_type: str = "",
+        allow_all_for_admin: bool = False,
     ) -> Tuple[Optional[Dict[str, Any]], List[Dict[str, Any]]]:
         """按 stream_id 精确匹配 -> 名称精确匹配 -> 名称子串匹配解析目标聊天流。"""
         query = target_stream.strip()
@@ -290,6 +355,7 @@ class AutonomousMotivationPlugin(MaiBotPlugin):
         streams = await self._list_available_streams(
             caller_stream_id=caller_stream_id,
             caller_chat_type=caller_chat_type,
+            allow_all_for_admin=allow_all_for_admin,
         )
 
         exact_id = [item for item in streams if item["stream_id"].lower() == query_lower]
@@ -603,7 +669,9 @@ class AutonomousMotivationPlugin(MaiBotPlugin):
         "list_autonomous_motivations",
         description=(
             "查看自己当前在当前聊天流中的局部自主动机、跨会话的全局兴趣动机，"
-            "以及可用于跨会话定向创建动机的真实聊天流列表（available_streams）。"
+            "以及当前允许访问的聊天流列表（available_streams；默认仅包含当前会话，"
+            "仅在管理员开启 allow_cross_session_targeting 后才包含白名单内的其他群聊，"
+            "且绝不会暴露其他用户的私聊）。"
         ),
         parameters=[
             ToolParameterInfo(
@@ -615,7 +683,7 @@ class AutonomousMotivationPlugin(MaiBotPlugin):
             ToolParameterInfo(
                 name="include_streams",
                 param_type=ToolParamType.BOOLEAN,
-                description="是否同时返回当前可前往的群聊/私聊名称列表（默认 true）",
+                description="是否同时返回当前允许访问的聊天流列表（默认 true）",
                 required=False,
             ),
         ],
@@ -628,12 +696,25 @@ class AutonomousMotivationPlugin(MaiBotPlugin):
         **kwargs: Any,
     ) -> Dict[str, Any]:
         del kwargs
+        caller_chat_type = await self._get_caller_chat_type(stream_id)
+        if not stream_id or caller_chat_type not in {"group", "private"} or not self._is_stream_allowed(
+            stream_id, caller_chat_type
+        ):
+            empty_result: Dict[str, Any] = {
+                "session_motivations": [],
+                "global_motivations": [],
+            }
+            if include_streams:
+                empty_result["available_streams"] = []
+            return empty_result
+
         store = self._require_store()
         statuses = ("active", "paused") if include_paused else ("active",)
-        session_list = (
-            await store.async_list_motivations(scope="session", stream_id=stream_id, statuses=statuses, limit=15)
-            if stream_id
-            else []
+        session_list = await store.async_list_motivations(
+            scope="session",
+            stream_id=stream_id,
+            statuses=statuses,
+            limit=15,
         )
         global_list = (
             await store.async_list_motivations(scope="global", statuses=statuses, limit=15)
@@ -645,7 +726,6 @@ class AutonomousMotivationPlugin(MaiBotPlugin):
             "global_motivations": [item.to_dict() for item in global_list],
         }
         if include_streams:
-            caller_chat_type = await self._get_caller_chat_type(stream_id)
             streams = await self._list_available_streams(
                 caller_stream_id=stream_id,
                 caller_chat_type=caller_chat_type,
@@ -666,8 +746,8 @@ class AutonomousMotivationPlugin(MaiBotPlugin):
         description=(
             "自主管理自己的内心动机：支持创建新动机(create)、更新强度或内容(update)、"
             "标记完成(complete)、暂停(pause)、恢复(resume)或忽略(dismiss)。"
-            "如需在另一个群聊/私聊主动开口，请先调用 list_autonomous_motivations 查看 available_streams，"
-            "然后以 scope='session' 并传入 target_stream（群名/私聊昵称或 stream_id）创建。"
+            "跨会话 target_stream 默认关闭，仅在管理员显式开启 allow_cross_session_targeting 时允许"
+            "定向到白名单内的其他群聊；绝不允许跨会话暴露或操作其他用户的私聊。"
         ),
         parameters=[
             ToolParameterInfo(
@@ -795,9 +875,12 @@ class AutonomousMotivationPlugin(MaiBotPlugin):
                         caller_stream_id=stream_id,
                         caller_chat_type=caller_chat_type,
                     )
+                    error_msg = f"未找到匹配「{target_query}」且当前可访问的真实聊天流"
+                    if not cfg.scope.allow_cross_session_targeting:
+                        error_msg += "（当前未开启跨会话定向 allow_cross_session_targeting，仅允许操作当前会话）"
                     return {
                         "success": False,
-                        "error": f"未找到匹配「{target_query}」且当前可访问的真实聊天流",
+                        "error": error_msg,
                         "available_streams": [
                             {"stream_id": item["stream_id"], "stream_name": item["stream_name"]}
                             for item in available[:20]
@@ -838,6 +921,10 @@ class AutonomousMotivationPlugin(MaiBotPlugin):
                 if not stream_id:
                     return {"success": False, "error": "创建会话局部动机需要有效的 stream_id 或 target_stream"}
                 stream_name, chat_type = await self._resolve_stream_info(stream_id)
+                if chat_type not in {"group", "private"}:
+                    return {"success": False, "error": "无法识别当前聊天流类型，禁止创建局部动机"}
+                if not self._is_stream_allowed(stream_id, chat_type):
+                    return {"success": False, "error": "当前聊天流已被禁用或不在白名单中"}
                 created = await store.async_create(
                     scope="session",
                     stream_id=stream_id,
@@ -855,18 +942,9 @@ class AutonomousMotivationPlugin(MaiBotPlugin):
                     max_active=cfg.scope.max_active_per_session,
                 )
             else:
-                if not cfg.scope.enable_global:
-                    return {"success": False, "error": "全局兴趣池当前未启用"}
-                # 平衡模式：未开启 allow_private_to_global 时，禁止私聊或未知来源直接写入全局池。
-                if caller_chat_type != "group" and not cfg.scope.allow_private_to_global:
-                    return {
-                        "success": False,
-                        "error": (
-                            "出于隐私保护，当前未开启 allow_private_to_global，"
-                            "禁止从私聊或未知来源直接写入全局兴趣池。"
-                            "若希望在指定群聊主动开口，请改用 scope='session' 并传入 target_stream（如群名）。"
-                        ),
-                    }
+                denied_reason = self._check_global_mutation_allowed(stream_id, caller_chat_type)
+                if denied_reason:
+                    return {"success": False, "error": denied_reason}
                 created = await store.async_create(
                     scope="global",
                     stream_id=GLOBAL_STREAM_ID,
@@ -886,8 +964,7 @@ class AutonomousMotivationPlugin(MaiBotPlugin):
                 if proactive_ready is True:
                     response_extra["warning"] = (
                         "全局动机不绑定具体聊天流，proactive_ready 已保持为 false；"
-                        "若希望在指定群聊或私聊主动开口，请使用 scope='session' 并传入 target_stream（如群名），"
-                        "可先调用 list_autonomous_motivations 查看 available_streams。"
+                        "若希望在当前聊天流安静后主动开口，请改用 scope='session'。"
                     )
             return {"success": True, "motivation": created.to_dict(), **response_extra}
 
@@ -898,18 +975,33 @@ class AutonomousMotivationPlugin(MaiBotPlugin):
         existing = await store.async_get_motivation(mid)
         if existing is None:
             return {"success": False, "error": f"未找到动机: {mid}"}
-        if existing.scope == "session" and stream_id and existing.stream_id != stream_id:
-            if caller_chat_type == "group" and existing.chat_type == "private":
-                return {"success": False, "error": "出于隐私保护，不能在群聊中操作私聊的局部动机"}
-            if not target_query:
-                return {"success": False, "error": "不能跨会话修改其他聊天流的局部动机，如需跨会话操作请传入 target_stream"}
-            matched, candidates = await self._resolve_target_stream(
-                target_query,
-                caller_stream_id=stream_id,
-                caller_chat_type=caller_chat_type,
-            )
-            if candidates or matched is None or matched["stream_id"] != existing.stream_id:
-                return {"success": False, "error": f"target_stream「{target_query}」与该动机所属会话不匹配"}
+        if existing.scope == "global":
+            denied_reason = self._check_global_mutation_allowed(stream_id, caller_chat_type)
+            if denied_reason:
+                return {"success": False, "error": denied_reason}
+        elif existing.scope == "session":
+            if not stream_id or caller_chat_type not in {"group", "private"}:
+                return {"success": False, "error": "无法确认当前会话来源，禁止修改会话局部动机"}
+            if existing.stream_id == stream_id:
+                if not self._is_stream_allowed(existing.stream_id, existing.chat_type):
+                    return {"success": False, "error": "当前聊天流已被禁用或不在白名单中"}
+            else:
+                if existing.chat_type == "private":
+                    return {"success": False, "error": "出于隐私保护，禁止跨会话操作其他私聊的局部动机"}
+                if not cfg.scope.allow_cross_session_targeting:
+                    return {
+                        "success": False,
+                        "error": "当前未开启跨会话定向（allow_cross_session_targeting=false），不能跨会话修改其他聊天流的局部动机",
+                    }
+                if not target_query:
+                    return {"success": False, "error": "不能跨会话修改其他聊天流的局部动机，如需跨会话操作请传入 target_stream"}
+                matched, candidates = await self._resolve_target_stream(
+                    target_query,
+                    caller_stream_id=stream_id,
+                    caller_chat_type=caller_chat_type,
+                )
+                if candidates or matched is None or matched["stream_id"] != existing.stream_id:
+                    return {"success": False, "error": f"target_stream「{target_query}」与该动机所属会话不匹配或未在允许范围内"}
 
         if normalized_action == "update":
             updated = await store.async_update(
@@ -984,15 +1076,78 @@ class AutonomousMotivationPlugin(MaiBotPlugin):
             return candidate
         return None
 
+    async def _is_command_operator(
+        self,
+        *,
+        platform: str = "",
+        user_id: str = "",
+        is_local_operator: bool = False,
+        message: Optional[Dict[str, Any]] = None,
+    ) -> bool:
+        """插件侧纵深防御校验 /motivation 命令调用者是否为 operator（拒绝插件代投递消息）。"""
+        msg_dict = message if isinstance(message, dict) else {}
+        message_info = msg_dict.get("message_info")
+        if isinstance(message_info, dict):
+            additional_config = message_info.get("additional_config")
+            if isinstance(additional_config, dict) and additional_config.get("relayed_by_plugin"):
+                return False
+        if is_local_operator is True:
+            return True
+
+        resolved_platform = platform.strip() or str(msg_dict.get("platform") or "").strip()
+        resolved_user_id = user_id.strip()
+        if not resolved_user_id and isinstance(message_info, dict):
+            user_info = message_info.get("user_info")
+            if isinstance(user_info, dict):
+                resolved_user_id = str(user_info.get("user_id") or "").strip()
+        if not resolved_platform or not resolved_user_id:
+            return False
+
+        scoped_caller = f"{resolved_platform.lower()}:{resolved_user_id}"
+        operator_list = await self.ctx.config.get("plugin.permission", [])
+        if scoped_caller in _normalize_scoped_user_ids(operator_list):
+            return True
+
+        command_permissions = await self.ctx.config.get("plugin.command_permissions", {})
+        if isinstance(command_permissions, dict):
+            rule = command_permissions.get(f"{PLUGIN_ID}.motivation")
+            allow_users: Any = None
+            if isinstance(rule, dict):
+                allow_users = rule.get("allow_users")
+            elif rule is not None and hasattr(rule, "allow_users"):
+                allow_users = rule.allow_users
+            if scoped_caller in _normalize_scoped_user_ids(allow_users):
+                return True
+        return False
+
     @Command(
         "motivation",
-        description="查看或管理麦麦的自主动机（list/generate/trigger/done/pause/resume/ignore/help）",
+        description="查看或管理麦麦的自主动机（仅限管理员 operator：list/generate/trigger/done/pause/resume/ignore/help）",
         pattern=r"^/(?:motivation|动机)(?:\s+(?P<subcmd>.*))?$",
         aliases=["动机"],
+        permission="operator",
     )
-    async def handle_motivation_command(self, stream_id: str = "", **kwargs: Any) -> Tuple[bool, str, bool]:
+    async def handle_motivation_command(
+        self,
+        stream_id: str = "",
+        platform: str = "",
+        user_id: str = "",
+        is_local_operator: bool = False,
+        message: Optional[Dict[str, Any]] = None,
+        **kwargs: Any,
+    ) -> Tuple[bool, str, bool]:
         if not stream_id:
             return False, "缺少会话 ID", True
+
+        if not await self._is_command_operator(
+            platform=platform,
+            user_id=user_id,
+            is_local_operator=is_local_operator,
+            message=message,
+        ):
+            denied = "你没有权限使用 /motivation 管理命令（仅限管理员 operator）。"
+            await self.ctx.send.text(denied, stream_id)
+            return False, denied, True
 
         matched_groups = kwargs.get("matched_groups")
         raw_subcmd = str(matched_groups.get("subcmd") or "").strip() if isinstance(matched_groups, dict) else ""
@@ -1053,6 +1208,10 @@ class AutonomousMotivationPlugin(MaiBotPlugin):
 
         if subcmd in {"generate", "refresh", "生成", "刷新"}:
             stream_name, chat_type = await self._resolve_stream_info(stream_id)
+            if chat_type not in {"group", "private"}:
+                reply = "无法识别当前会话类型，跳过提炼"
+                await self.ctx.send.text(reply, stream_id)
+                return False, reply, True
             outcome = await self._require_extractor().extract_for_session(
                 stream_id=stream_id,
                 stream_name=stream_name,
@@ -1173,8 +1332,8 @@ class AutonomousMotivationPlugin(MaiBotPlugin):
                 "type": "list",
                 "items": [
                     "异步消息累计提炼 + 后台定时巡检衰减与归纳",
-                    "私聊默认隔离全局池，支持 target_stream 显式跨群定向",
-                    "提供 /motivation 命令与 LLM 自主管理工具",
+                    "默认严格会话隔离，私聊默认隔离全局池并支持管理员白名单跨群定向",
+                    "提供仅限管理员 operator 的 /motivation 命令与 LLM 自主管理工具",
                 ],
             },
             {
@@ -1347,7 +1506,7 @@ class AutonomousMotivationPlugin(MaiBotPlugin):
         query = stream_name_query.strip()
         if not query:
             raise ValueError("创建会话局部动机时必须填写目标群聊/私聊名称关键词")
-        matched, candidates = await self._resolve_target_stream(query, caller_chat_type="private")
+        matched, candidates = await self._resolve_target_stream(query, allow_all_for_admin=True)
         if candidates:
             names = "、".join(item["stream_name"] for item in candidates[:5])
             raise ValueError(f"「{query}」匹配到多个聊天流（{names}），请填写更精确的名称")

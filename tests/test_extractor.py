@@ -299,3 +299,70 @@ async def test_global_synthesis_excludes_stale_completed_items(tmp_path: Path) -
         assert outcome.skipped_reason == "没有可用于归纳的近期局部动机素材"
     finally:
         await store.async_close()
+
+
+@pytest.mark.asyncio
+async def test_extraction_enforces_cooldown_and_rejects_unknown_chat_type(tmp_path: Path) -> None:
+    cfg = AutonomousMotivationConfig()
+    cfg.extraction.min_extract_interval_seconds = 600
+    store = MotivationStore(tmp_path / "motivations.db")
+    await store.async_init()
+    try:
+        llm_cap = _FakeLLMCap(
+            [
+                {
+                    "success": True,
+                    "response": json.dumps(
+                        {"create": [], "reinforce": [], "complete": [], "global_candidates": []},
+                        ensure_ascii=False,
+                    ),
+                }
+            ]
+        )
+        ctx = _FakeCtx(
+            message_cap=_FakeMessageCap([{"id": "1"}, {"id": "2"}], "群友: 随便聊聊"),
+            llm_cap=llm_cap,
+        )
+        extractor = MotivationExtractor(
+            ctx=ctx,  # type: ignore[arg-type]
+            store=store,
+            get_config=lambda: cfg,
+            get_persona=lambda: ("麦麦", "活泼好奇"),
+        )
+
+        # 未知会话类型必须 fail-closed 拒绝提炼
+        unknown_outcome = await extractor.extract_for_session(
+            stream_id="unknown_stream",
+            stream_name="未知会话",
+            chat_type="unknown",
+            force=True,
+        )
+        assert unknown_outcome.skipped_reason == "无法识别会话类型"
+        assert len(llm_cap.prompts) == 0
+
+        # 首次提炼记录 last_extracted_at 后，非强制调用必须在冷却期内跳过
+        await store.async_record_incoming_message(
+            stream_id="group_cool",
+            stream_name="冷却测试群",
+            chat_type="group",
+            platform="qq",
+        )
+        first = await extractor.extract_for_session(
+            stream_id="group_cool",
+            stream_name="冷却测试群",
+            chat_type="group",
+            force=False,
+        )
+        assert first.skipped_reason == ""
+        assert len(llm_cap.prompts) == 1
+
+        second = await extractor.extract_for_session(
+            stream_id="group_cool",
+            stream_name="冷却测试群",
+            chat_type="group",
+            force=False,
+        )
+        assert second.skipped_reason == "提炼冷却中"
+        assert len(llm_cap.prompts) == 1
+    finally:
+        await store.async_close()

@@ -15,7 +15,7 @@ class PluginSectionConfig(PluginConfigBase):
     __ui_order__ = 0
 
     enabled: bool = Field(default=True, description="是否启用自主动机插件")
-    config_version: str = Field(default="1.0.0", description="配置版本", json_schema_extra={"hidden": True})
+    config_version: str = Field(default="1.0.1", description="配置版本", json_schema_extra={"hidden": True})
 
 
 class ScopeConfig(PluginConfigBase):
@@ -30,9 +30,20 @@ class ScopeConfig(PluginConfigBase):
     enable_global: bool = Field(default=True, description="是否启用麦麦全局兴趣动机池")
     allow_private_to_global: bool = Field(
         default=False,
+        description="是否允许私聊内容沉淀或写入全局兴趣池（默认关闭以防隐私跨会话泄露）",
+    )
+    allow_cross_session_targeting: bool = Field(
+        default=False,
         description=(
-            "是否允许私聊内容沉淀到全局兴趣池（默认关闭以防隐私跨会话泄露；"
-            "平衡模式下私聊仍可通过 target_stream 显式定向到允许的群聊）"
+            "是否允许 LLM 工具通过 target_stream 跨会话枚举或操作其他群聊的局部动机"
+            "（默认关闭以防跨会话信息泄露与提示词注入扩散；即便开启也严禁跨会话暴露或操作其他用户的私聊）"
+        ),
+    )
+    cross_session_target_stream_ids: List[str] = Field(
+        default_factory=list,
+        description=(
+            "允许跨会话定向的目标群聊 stream_id 白名单"
+            "（仅在 allow_cross_session_targeting=true 时生效；留空表示允许所有未禁用的群聊，建议显式填写目标群 stream_id）"
         ),
     )
     max_active_per_session: int = Field(default=5, ge=1, le=20, description="每个聊天流最多保留的活跃局部动机数量")

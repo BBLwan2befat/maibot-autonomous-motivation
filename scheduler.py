@@ -285,6 +285,10 @@ class MotivationScheduler:
             config = self._get_config()
             if not config.plugin.enabled:
                 raise ValueError("插件当前未启用")
+            if not config.proactive.enabled:
+                if manual:
+                    raise ValueError("主动唤醒功能当前未启用")
+                return None
 
             fresh = await self._store.async_get_motivation(motivation_id)
             if fresh is None:

@@ -331,6 +331,8 @@ class MotivationExtractor:
         config = self._get_config()
         if not config.plugin.enabled:
             return ExtractionOutcome(skipped_reason="插件未启用")
+        if chat_type not in {"group", "private"}:
+            return ExtractionOutcome(skipped_reason="无法识别会话类型")
         if self._is_stream_allowed is not None and not self._is_stream_allowed(stream_id, chat_type):
             return ExtractionOutcome(skipped_reason="会话当前不允许提炼")
         if chat_type == "group" and not config.scope.enable_group:
@@ -339,6 +341,14 @@ class MotivationExtractor:
             return ExtractionOutcome(skipped_reason="未启用私聊动机")
 
         activity_before = await self._store.async_get_session_activity(stream_id)
+        now = time.time()
+        if (
+            not force
+            and activity_before is not None
+            and activity_before.last_extracted_at > 0
+            and (now - activity_before.last_extracted_at) < config.extraction.min_extract_interval_seconds
+        ):
+            return ExtractionOutcome(skipped_reason="提炼冷却中")
         pending_before = activity_before.pending_message_count if activity_before is not None else 0
 
         messages = await self._ctx.message.get_recent(
@@ -382,7 +392,7 @@ class MotivationExtractor:
             else []
         )
         allow_global = config.scope.enable_global and (
-            chat_type != "private" or config.scope.allow_private_to_global
+            chat_type == "group" or (chat_type == "private" and config.scope.allow_private_to_global)
         )
 
         bot_name, personality = self._get_persona()
@@ -423,7 +433,7 @@ class MotivationExtractor:
         if self._is_stream_allowed is not None and not self._is_stream_allowed(stream_id, chat_type):
             return ExtractionOutcome(skipped_reason="提炼期间会话已被禁用，已丢弃结果")
         latest_allow_global = latest_config.scope.enable_global and (
-            chat_type != "private" or latest_config.scope.allow_private_to_global
+            chat_type == "group" or (chat_type == "private" and latest_config.scope.allow_private_to_global)
         )
 
         batch = _prepare_extraction_batch(

@@ -2,7 +2,7 @@
   "manifest_version": 2,
   "id": "github.bblwan2befat.autonomous-motivation",
   "plugin_type": "chat",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "name": "自主动机 (Autonomous Motivation)",
   "description": "让麦麦从群聊与私聊中提炼并演化自己的双层自主动机（会话局部 + 全局兴趣），通过上下文注入、主动唤醒与自主管理工具形成持续连贯的行为内驱力。",
   "author": {
