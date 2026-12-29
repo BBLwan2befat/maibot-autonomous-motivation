@@ -47,10 +47,14 @@ def build_planner_motivation_block(
     session_motivations: Sequence[Motivation],
     global_motivations: Sequence[Motivation],
     *,
+    recalled_motivations: Sequence[Motivation] = (),
     stream_name: str = "",
 ) -> str:
     """生成注入到 Planner 尾部的自然内心独白块（不含工具语法手册或百分比）。"""
-    if not session_motivations and not global_motivations:
+    recalled_ids = {item.id for item in recalled_motivations}
+    filtered_session = [item for item in session_motivations if item.id not in recalled_ids]
+    filtered_global = [item for item in global_motivations if item.id not in recalled_ids]
+    if not filtered_session and not filtered_global and not recalled_motivations:
         return ""
 
     header = f"（你在「{stream_name}」此刻心里隐约挂着的小念头）" if stream_name else "（你此刻心里隐约挂着的小念头）"
@@ -62,17 +66,26 @@ def build_planner_motivation_block(
         "若某件念头已经聊完或过时，可按需用工具收尾。",
     ]
 
-    if session_motivations:
+    if recalled_motivations:
+        lines.append(
+            "刚才聊到的话让你忽然想起一件之前差点忘了的旧念头（只在顺嘴接得上时自然带一句，别生硬翻旧账，也别提“记起来/记忆库”）："
+        )
+        for item in recalled_motivations:
+            kind_label = KIND_LABELS.get(item.kind, item.kind)
+            hint = f"（适合时机：{item.trigger_hint}）" if item.trigger_hint else ""
+            lines.append(f"- [{item.id}] {kind_label}·忽然想起：{item.title}——{item.content}{hint}")
+
+    if filtered_session:
         lines.append("当前聊天里惦记的事：")
-        for item in session_motivations:
+        for item in filtered_session:
             kind_label = KIND_LABELS.get(item.kind, item.kind)
             feeling = _describe_feeling(item.intensity, item.urgency)
             hint = f"（适合时机：{item.trigger_hint}）" if item.trigger_hint else ""
             lines.append(f"- [{item.id}] {kind_label}·{feeling}：{item.title}——{item.content}{hint}")
 
-    if global_motivations:
+    if filtered_global:
         lines.append("最近一直挺感兴趣的：")
-        for item in global_motivations:
+        for item in filtered_global:
             kind_label = KIND_LABELS.get(item.kind, item.kind)
             feeling = _describe_feeling(item.intensity, item.urgency)
             lines.append(f"- [{item.id}] {kind_label}·{feeling}：{item.title}——{item.content}")
@@ -121,19 +134,29 @@ def inject_motivation_into_planner_items(
 def build_replyer_motivation_hint(
     session_motivations: Sequence[Motivation],
     global_motivations: Sequence[Motivation],
+    *,
+    recalled_motivations: Sequence[Motivation] = (),
 ) -> str:
     """生成追加到 Replyer extra_prompt 的轻量自然提示。"""
-    if not session_motivations and not global_motivations:
+    recalled_ids = {item.id for item in recalled_motivations}
+    filtered_session = [item for item in session_motivations if item.id not in recalled_ids]
+    filtered_global = [item for item in global_motivations if item.id not in recalled_ids]
+    if not filtered_session and not filtered_global and not recalled_motivations:
         return ""
 
     parts: List[str] = []
-    if session_motivations:
+    if recalled_motivations:
+        top_recalled = recalled_motivations[0]
+        parts.append(
+            f"你刚才因为聊到相关话题忽然想起：{top_recalled.title}（{top_recalled.content[:120].rstrip()}）"
+        )
+    if filtered_session:
         top_session = "；".join(
-            f"{item.title}（{item.content[:120].rstrip()}）" for item in session_motivations[:2]
+            f"{item.title}（{item.content[:120].rstrip()}）" for item in filtered_session[:2]
         )
         parts.append(f"你在这个聊天里还惦记着：{top_session}")
-    if global_motivations:
-        top_global = "；".join(item.title for item in global_motivations[:2])
+    if filtered_global:
+        top_global = "；".join(item.title for item in filtered_global[:2])
         parts.append(f"你最近挺感兴趣的话题：{top_global}")
 
     return (

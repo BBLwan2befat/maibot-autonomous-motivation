@@ -123,6 +123,7 @@ class _FakeLLMCap:
                             "title": "打听耶加雪菲冲煮",
                             "content": "想问问他用的水温与粉水比",
                             "kind": "curiosity",
+                            "source_excerpt": "今天喝了耶加雪菲，酸甜感绝了",
                             "intensity": 0.78,
                             "urgency": 0.65,
                             "proactive_ready": True,
@@ -645,5 +646,81 @@ async def test_non_operator_command_rejection_and_proactive_disabled_guard(tmp_p
         )
         assert ok_local is True
         assert global_id in local_text
+    finally:
+        await plugin.on_unload()
+
+
+@pytest.mark.asyncio
+async def test_dormant_recall_end_to_end_injection_dedup(tmp_path: Path) -> None:
+    plugin = AutonomousMotivationPlugin()
+    cfg = AutonomousMotivationConfig()
+    cfg.lifecycle.tick_interval_seconds = 3600
+    plugin.set_plugin_config(cfg.model_dump(mode="python"))
+    ctx = _FakeCtx(tmp_path / "data")
+    plugin._set_context(ctx)  # type: ignore[arg-type]
+
+    await plugin.on_load()
+    try:
+        store = plugin._require_store()
+        dormant = await store.async_create(
+            scope="session",
+            stream_id="g_coffee",
+            stream_name="咖啡交流群",
+            chat_type="group",
+            title="手摇磨豆机刻度",
+            content="想问问大家手摇磨豆机调多少格适合手冲",
+            source_excerpt="手摇磨豆机调多少格",
+            intensity=0.60,
+            urgency=0.50,
+            proactive_ready=True,
+        )
+        await store.async_set_status(dormant.id, "expired", actor="scheduler")
+
+        # 收到提及关键词的新消息 -> 自动唤醒沉睡动机并标记为最近忽然想起
+        await plugin.observe_incoming_message(
+            message={
+                "session_id": "g_coffee",
+                "platform": "qq",
+                "processed_plain_text": "刚入手了手摇磨豆机，不知道刻度该调多少",
+                "is_command": False,
+                "is_notify": False,
+                "message_info": {
+                    "group_info": {"group_id": "12345", "group_name": "咖啡交流群"},
+                    "user_info": {"user_id": "u1", "user_nickname": "豆友"},
+                },
+            }
+        )
+        refreshed = await store.async_get_motivation(dormant.id)
+        assert refreshed is not None
+        assert refreshed.status == "active"
+        assert refreshed.proactive_ready is False
+
+        # Planner 注入应将其放在“忽然想起”小节，且不会在“当前聊天里惦记的事”重复出现
+        planner_res = await plugin.inject_motivations_to_planner(
+            items=[
+                {
+                    "item_type": "UserMessageItem",
+                    "meta": {"item_id": "u_tail", "logical_turn_id": None, "timestamp": "2026-12-29T13:30:00"},
+                    "parts": [{"type": "text", "text": "刚入手了手摇磨豆机，不知道刻度该调多少"}],
+                }
+            ],
+            session_id="g_coffee",
+        )
+        injected_items = planner_res["modified_kwargs"]["items"]
+        assert len(injected_items) == 2
+        planner_text = injected_items[1]["parts"][0]["text"]
+        assert "忽然想起" in planner_text
+        assert "手摇磨豆机刻度" in planner_text
+        assert "当前聊天里惦记的事：" not in planner_text
+
+        # Replyer 注入应同样使用“忽然想起”提示且不重复
+        replyer_res = await plugin.inject_motivations_to_replyer(
+            session_id="g_coffee",
+            extra_prompt="",
+            match_text="刚入手了手摇磨豆机，不知道刻度该调多少",
+        )
+        replyer_hint = replyer_res["modified_kwargs"]["extra_prompt"]
+        assert "忽然想起：手摇磨豆机刻度" in replyer_hint
+        assert "你在这个聊天里还惦记着：" not in replyer_hint
     finally:
         await plugin.on_unload()

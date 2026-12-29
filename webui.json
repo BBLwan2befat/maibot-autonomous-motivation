@@ -329,6 +329,7 @@
               "children": [
                 {
                   "type": "table",
+                  "label": "已完成、已淡忘沉睡与已忽略的历史动机（已淡忘沉睡项在保留期内聊到相关话题仍可忽然想起）",
                   "value": {
                     "source": "dashboard",
                     "field": "archived_rows"

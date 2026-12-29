@@ -48,7 +48,7 @@ STATUS_LABELS: Dict[str, str] = {
     "active": "活跃",
     "paused": "暂停",
     "completed": "已完成",
-    "expired": "已衰减过期",
+    "expired": "已淡忘沉睡",
     "dismissed": "已忽略",
 }
 
@@ -61,6 +61,7 @@ EVENT_TYPE_LABELS: Dict[str, str] = {
     "completed": "完成",
     "expired": "过期归档",
     "dismissed": "忽略归档",
+    "recalled": "忽然想起",
     "deleted": "删除",
     "purged": "清理归档",
     "proactive_triggered": "主动唤醒",
@@ -160,6 +161,7 @@ class Motivation:
     last_proactive_at: float
     expires_at: float
     last_decayed_at: float = 0.0
+    last_recalled_at: float = 0.0
 
     def to_dict(self) -> Dict[str, Any]:
         """导出完整字典表示。"""
@@ -189,6 +191,7 @@ class Motivation:
             "last_reinforced_at": self.last_reinforced_at,
             "last_proactive_at": self.last_proactive_at,
             "last_decayed_at": self.last_decayed_at,
+            "last_recalled_at": self.last_recalled_at,
             "expires_at": self.expires_at,
         }
 
@@ -282,6 +285,7 @@ class ExtractionOutcome:
     reinforced: List[str] = field(default_factory=list)
     completed: List[str] = field(default_factory=list)
     global_created: List[str] = field(default_factory=list)
+    rejected_ungrounded: int = 0
     skipped_reason: str = ""
 
     def to_dict(self) -> Dict[str, Any]:
@@ -291,5 +295,6 @@ class ExtractionOutcome:
             "reinforced": list(self.reinforced),
             "completed": list(self.completed),
             "global_created": list(self.global_created),
+            "rejected_ungrounded": self.rejected_ungrounded,
             "skipped_reason": self.skipped_reason,
         }

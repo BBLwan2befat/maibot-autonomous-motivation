@@ -7,7 +7,11 @@ import json
 import pytest
 
 from plugins.autonomous_motivation.config import AutonomousMotivationConfig
-from plugins.autonomous_motivation.extractor import MotivationExtractor, parse_llm_json_object
+from plugins.autonomous_motivation.extractor import (
+    MotivationExtractor,
+    parse_llm_json_object,
+    verify_source_excerpt,
+)
 from plugins.autonomous_motivation.store import MotivationStore
 
 
@@ -185,6 +189,7 @@ async def test_group_extraction_dedups_and_handles_dirty_float(tmp_path: Path) -
                     "title": "追问新番观后感",
                     "content": "群友推荐了一部科幻番，想看完回来聊聊",
                     "kind": "curiosity",
+                    "source_excerpt": "这部科幻番超棒",
                     "intensity": 0.60,
                     "urgency": 0.40,
                     "proactive_ready": False,
@@ -208,6 +213,7 @@ async def test_group_extraction_dedups_and_handles_dirty_float(tmp_path: Path) -
                     "title": "追问新番观后感",
                     "content": "还是挺想聊聊大家推荐的那部科幻番",
                     "kind": "curiosity",
+                    "source_excerpt": "这部科幻番超棒",
                     "intensity": 0.65,
                     "urgency": 0.55,
                     "proactive_ready": True,
@@ -364,5 +370,99 @@ async def test_extraction_enforces_cooldown_and_rejects_unknown_chat_type(tmp_pa
         )
         assert second.skipped_reason == "提炼冷却中"
         assert len(llm_cap.prompts) == 1
+    finally:
+        await store.async_close()
+
+
+def test_verify_source_excerpt_grounding_rules() -> None:
+    chat_log = (
+        "[14:02] 小明：我下周准备去杭州参加漫展啦，好期待！\n"
+        "[14:03] 阿红: 这家店的浅烘耶加雪菲味道真的很绝\n"
+        "[14:05] 小白: 刚才系统提示 200 OK"
+    )
+    # 精确匹配、去引号、省略号分段、长句轻微误差容错
+    assert verify_source_excerpt("去杭州参加漫展", chat_log) is True
+    assert verify_source_excerpt("「浅烘耶加雪菲味道真的很绝」", chat_log) is True
+    assert verify_source_excerpt("准备去杭州...好期待", chat_log) is True
+    assert verify_source_excerpt("这家店的浅烘耶加雪菲味道真绝", chat_log) is True
+
+    # 拒绝空串、过短、仅发言人名/时间戳、脑补文案
+    assert verify_source_excerpt("", chat_log) is False
+    assert verify_source_excerpt("杭州", chat_log) is False
+    assert verify_source_excerpt("14:02 小明", chat_log) is False
+    assert verify_source_excerpt("小明：", chat_log) is False
+    assert verify_source_excerpt("他今天看起来心情很不好其实压力很大", chat_log) is False
+    assert verify_source_excerpt("去...好", chat_log) is False
+
+
+@pytest.mark.asyncio
+async def test_extractor_rejects_ungrounded_create_and_respects_toggle(tmp_path: Path) -> None:
+    cfg = AutonomousMotivationConfig()
+    store = MotivationStore(tmp_path / "motivations.db")
+    await store.async_init()
+    try:
+        payload = {
+            "create": [
+                {
+                    "title": "脑补的担心",
+                    "content": "感觉他最近一定特别焦虑",
+                    "kind": "social_followup",
+                    "source_excerpt": "他没说出口其实一直很难过",
+                    "intensity": 0.65,
+                    "urgency": 0.40,
+                    "proactive_ready": False,
+                }
+            ],
+            "reinforce": [],
+            "complete": [],
+            "global_candidates": [
+                {
+                    "title": "关注手冲咖啡",
+                    "content": "最近对不同烘焙度的咖啡风味挺好奇",
+                    "kind": "personal_goal",
+                    "intensity": 0.58,
+                }
+            ],
+        }
+        ctx = _FakeCtx(
+            message_cap=_FakeMessageCap(
+                [{"id": "1"}, {"id": "2"}],
+                "[12:00] 小豆: 今天试了中烘埃塞俄比亚手冲，花香挺明显",
+            ),
+            llm_cap=_FakeLLMCap(
+                [
+                    {"success": True, "response": json.dumps(payload, ensure_ascii=False)},
+                    {"success": True, "response": json.dumps(payload, ensure_ascii=False)},
+                ]
+            ),
+        )
+        extractor = MotivationExtractor(
+            ctx=ctx,  # type: ignore[arg-type]
+            store=store,
+            get_config=lambda: cfg,
+            get_persona=lambda: ("麦麦", "活泼好奇"),
+        )
+        # 默认开启 require_source_grounding：丢弃脑补 create，保留 global_candidates
+        o1 = await extractor.extract_for_session(
+            stream_id="g_ground",
+            stream_name="咖啡群",
+            chat_type="group",
+            force=True,
+        )
+        assert o1.created == []
+        assert o1.rejected_ungrounded == 1
+        assert len(o1.global_created) == 1
+        assert "不可替对方脑补" in ctx.llm.prompts[0]
+
+        # 关闭开关后允许通过
+        cfg.extraction.require_source_grounding = False
+        o2 = await extractor.extract_for_session(
+            stream_id="g_ground",
+            stream_name="咖啡群",
+            chat_type="group",
+            force=True,
+        )
+        assert len(o2.created) == 1
+        assert o2.rejected_ungrounded == 0
     finally:
         await store.async_close()

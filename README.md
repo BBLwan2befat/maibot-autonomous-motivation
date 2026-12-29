@@ -16,6 +16,8 @@
 
 2. **高可靠全链路融合**
    - **观察 Hook**（`chat.receive.after_process` / `send_service.after_send`）：异步记录消息活跃度与麦麦发言时间；按会话加锁 + 消息水位原子提交，防止并行提炼丢失新消息。
+   - **原话锚定防脑补**：自动提炼新建会话局部动机时，强制校验 `source_excerpt` 必须锚定到近期 `<chat_log>` 中的真实发言原话片段，自动丢弃无原文支撑的脑补念头。
+   - **遗忘 ≠ 删除（沉睡重燃）**：自然衰减或超期/容量淘汰的动机进入 `expired`（已淡忘沉睡）态而非硬删；在保留期内再次聊到相关关键词时，无锁命中并温和恢复回短暂活跃态（`proactive_ready=false`），以“忽然想起”语气自然注入 Planner 与 Replyer。
    - **自然上下文注入**（`maisaka.planner.before_request` / `maisaka.replyer.before_request`）：无锁读取不可变内存快照，在请求末尾追加独立 `UserMessageItem`，绝不改动 System Prompt 或既有历史项，保护 Prompt Prefix Cache。
    - **后台巡检与主动唤醒**：按每条动机自身的 `last_decayed_at` 独立衰减与过期归档；在免打扰时段外、静默窗口与冷却/每日上限均满足时调用 `maisaka.proactive.trigger`。所有自动/手动唤醒入口共享统一投递锁。
    - **WebUI v2 管理面板与首页卡片**：提供实时统计、活跃/归档/活跃度/演化日志标签页、类型分布图与手动创建表单；耗时扫描与巡检通过后台任务异步执行，避免 HTTP 超时。
@@ -41,12 +43,18 @@
 | `scope.allowed_stream_ids` / `blocked_stream_ids` | `[]` | 真实 `stream_id` 白/黑名单（可在 WebUI「聊天流活跃度」表格复制） |
 | `extraction.message_threshold` | `12` | 累计多少条新消息触发异步提炼 |
 | `extraction.min_extract_interval_seconds` | `300` | 同一会话两次提炼最小冷却秒数 |
+| `extraction.require_source_grounding` | `true` | 自动提炼新建会话动机时强制校验 `source_excerpt` 锚定到聊天原话 |
 | `injection.min_inject_intensity` | `0.25` | 对话注入最低强度（建议不低于 `expire_intensity_threshold`） |
 | `proactive.enabled` | `true` | 是否允许基于高强度局部动机主动唤醒发言 |
 | `proactive.min_idle_minutes` / `max_idle_hours` | `15` / `48` | 允许主动唤醒的会话静默时间窗口 |
 | `proactive.max_daily_triggers` | `6` | 每日全局主动唤醒上限 |
 | `proactive.quiet_hours_start` / `quiet_hours_end` | `23` / `8` | 免打扰时段（支持跨午夜；起止相同表示关闭免打扰） |
-| `lifecycle.expire_intensity_threshold` | `0.15` | 自然衰减归档阈值 |
+| `lifecycle.expire_intensity_threshold` | `0.15` | 自然衰减进入沉睡态的阈值 |
+| `lifecycle.enable_dormant_recall` | `true` | 是否启用沉睡动机关键词重燃（聊到相关话题时忽然想起） |
+| `lifecycle.dormant_retention_days` | `30` | 已淡忘沉睡动机保留可被关键词重新想起的天数 |
+| `lifecycle.recall_revive_intensity` | `0.48` | 忽然想起时温和恢复活跃的初始强度 |
+| `lifecycle.recall_ttl_hours` | `24` | 忽然想起后短暂保持活跃的小时数 |
+| `lifecycle.recall_cooldown_hours` | `12` | 同一条沉睡动机两次被忽然想起的最小冷却小时数 |
 | `llm.task_name` | `"utils"` | 提炼与归纳使用的宿主模型任务名（注意按需控制模型成本） |
 | `llm.temperature` | `0.3` | 采样温度（结构化 JSON 提炼建议 0.2~0.4） |
 

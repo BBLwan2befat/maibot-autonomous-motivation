@@ -3,6 +3,7 @@
 from pathlib import Path
 
 import pytest
+import sqlite3
 
 from plugins.autonomous_motivation.models import GLOBAL_STREAM_ID, GLOBAL_STREAM_NAME, clamp_unit, parse_bool_strict
 from plugins.autonomous_motivation.store import MotivationStore, compute_similarity
@@ -210,5 +211,181 @@ async def test_store_per_record_decay_and_sql_proactive_filter(tmp_path: Path) -
         assert stats2 == {"decayed": 1, "expired": 1}
         final_old = await store.async_get_motivation(m_old.id)
         assert final_old is not None and final_old.status == "expired"
+    finally:
+        await store.async_close()
+
+
+@pytest.mark.asyncio
+async def test_dormant_recall_matching_isolation_and_resurrection(tmp_path: Path) -> None:
+    db_path = tmp_path / "legacy_motivations.db"
+    # 构造缺少 last_recalled_at 的旧表，验证自动迁移。
+    conn = sqlite3.connect(str(db_path))
+    conn.executescript(
+        """
+        CREATE TABLE motivations (
+            id TEXT PRIMARY KEY,
+            scope TEXT NOT NULL,
+            stream_id TEXT NOT NULL,
+            stream_name TEXT NOT NULL,
+            chat_type TEXT NOT NULL,
+            title TEXT NOT NULL,
+            content TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            trigger_hint TEXT NOT NULL DEFAULT '',
+            source_excerpt TEXT NOT NULL DEFAULT '',
+            intensity REAL NOT NULL,
+            urgency REAL NOT NULL,
+            proactive_ready INTEGER NOT NULL DEFAULT 0,
+            status TEXT NOT NULL,
+            proactive_count INTEGER NOT NULL DEFAULT 0,
+            mention_count INTEGER NOT NULL DEFAULT 1,
+            created_at REAL NOT NULL,
+            updated_at REAL NOT NULL,
+            last_reinforced_at REAL NOT NULL,
+            last_proactive_at REAL NOT NULL DEFAULT 0,
+            last_decayed_at REAL NOT NULL DEFAULT 0,
+            expires_at REAL NOT NULL DEFAULT 0
+        );
+        """
+    )
+    conn.commit()
+    conn.close()
+
+    store = MotivationStore(db_path)
+    await store.async_init()
+    try:
+        base_ts = 100_000.0
+        # 在 s1 创建一条将被淡忘的露营动机
+        dormant = await store.async_create(
+            scope="session",
+            stream_id="s1",
+            stream_name="户外群",
+            chat_type="group",
+            title="露营装备清单",
+            content="想问问大家天幕和卡式炉带了哪种",
+            source_excerpt="这周末去湖边露营要带天幕",
+            intensity=0.70,
+            urgency=0.65,
+            proactive_ready=True,
+            max_active=1,
+            now=base_ts,
+        )
+        await store.async_set_status(dormant.id, "expired", actor="scheduler", now=base_ts + 10.0)
+
+        # 同时在 s1 放入一条活跃高分动机（容量为 1），验证重燃时不会把刚想起的自己裁剪掉
+        active_other = await store.async_create(
+            scope="session",
+            stream_id="s1",
+            stream_name="户外群",
+            chat_type="group",
+            title="周五聚餐地点",
+            content="大家想吃火锅还是烧烤",
+            intensity=0.80,
+            urgency=0.50,
+            max_active=1,
+            now=base_ts + 20.0,
+        )
+
+        # 创建 paused / completed / dismissed 状态动机，均绝不应被召回
+        for status_name, title_text in (
+            ("paused", "天幕暂停测试"),
+            ("completed", "露营完成测试"),
+            ("dismissed", "天幕忽略测试"),
+        ):
+            item = await store.async_create(
+                scope="session",
+                stream_id="s1",
+                stream_name="户外群",
+                chat_type="group",
+                title=title_text,
+                content="关于天幕和露营的测试",
+                max_active=5,
+                now=base_ts + 25.0,
+            )
+            await store.async_set_status(item.id, status_name, actor="user", now=base_ts + 30.0)
+
+        # 重建容量为 1 之后的活跃项：保持 active_other 在线，其他状态不进入沉睡索引
+        await store.async_set_status(active_other.id, "active", actor="system", max_active=1, now=base_ts + 35.0)
+
+        # 1. 停用词/无关闲聊不误触
+        assert (
+            store.find_cached_dormant_recall_for_session(
+                "s1",
+                "哈哈今天真的好累啊，大家早点睡",
+                now=base_ts + 3600.0,
+            )
+            == []
+        )
+
+        # 2. 跨会话严格隔离：s2 聊到露营/天幕不会召回 s1 的沉睡动机
+        assert (
+            store.find_cached_dormant_recall_for_session(
+                "s2",
+                "这周末准备去湖边露营带天幕",
+                now=base_ts + 3600.0,
+            )
+            == []
+        )
+
+        # 3. 超过保留期不召回
+        assert (
+            store.find_cached_dormant_recall_for_session(
+                "s1",
+                "这周末准备去湖边露营带天幕",
+                retention_days=30,
+                now=base_ts + 40 * 86400.0,
+            )
+            == []
+        )
+
+        # 4. 命中关键词成功无锁召回并温和恢复
+        hits = store.find_cached_dormant_recall_for_session(
+            "s1",
+            "这周末你们去湖边露营带天幕了吗",
+            retention_days=30,
+            cooldown_hours=12,
+            now=base_ts + 3600.0,
+        )
+        assert len(hits) == 1
+        hit_item, hit_score, matched_terms = hits[0]
+        assert hit_item.id == dormant.id
+        assert hit_score >= 0.45
+        assert matched_terms
+
+        revived = await store.async_recall_motivation(
+            dormant.id,
+            revive_intensity=0.48,
+            recall_ttl_hours=24,
+            matched_terms=matched_terms,
+            max_active=1,
+            now=base_ts + 3600.0,
+        )
+        assert revived is not None
+        assert revived.status == "active"
+        assert revived.proactive_ready is False
+        assert revived.intensity == pytest.approx(0.70, abs=0.001)
+        assert revived.urgency == pytest.approx(0.35, abs=0.001)
+        assert revived.last_recalled_at == pytest.approx(base_ts + 3600.0, abs=0.001)
+        events = await store.async_list_events(limit=10)
+        assert any(ev.event_type == "recalled" and ev.motivation_id == dormant.id for ev in events)
+
+        # 5. 再次淡忘后进入冷却期：12 小时内不应重复被忽然想起
+        await store.async_set_status(dormant.id, "expired", actor="scheduler", now=base_ts + 4000.0)
+        assert (
+            store.find_cached_dormant_recall_for_session(
+                "s1",
+                "这周末你们去湖边露营带天幕了吗",
+                cooldown_hours=12,
+                now=base_ts + 5000.0,
+            )
+            == []
+        )
+        after_cd = store.find_cached_dormant_recall_for_session(
+            "s1",
+            "这周末你们去湖边露营带天幕了吗",
+            cooldown_hours=12,
+            now=base_ts + 3600.0 + 13 * 3600.0,
+        )
+        assert [item.id for item, _, _ in after_cd] == [dormant.id]
     finally:
         await store.async_close()

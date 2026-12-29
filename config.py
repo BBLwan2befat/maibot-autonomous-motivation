@@ -15,7 +15,7 @@ class PluginSectionConfig(PluginConfigBase):
     __ui_order__ = 0
 
     enabled: bool = Field(default=True, description="是否启用自主动机插件")
-    config_version: str = Field(default="1.0.1", description="配置版本", json_schema_extra={"hidden": True})
+    config_version: str = Field(default="1.1.0", description="配置版本", json_schema_extra={"hidden": True})
 
 
 class ScopeConfig(PluginConfigBase):
@@ -71,6 +71,10 @@ class ExtractionConfig(PluginConfigBase):
     min_periodic_messages: int = Field(default=4, ge=1, le=100, description="后台补提炼所需的最小待处理消息数")
     context_message_limit: int = Field(default=24, ge=6, le=100, description="提炼时读取的最近消息条数")
     global_synthesis_interval_minutes: int = Field(default=120, ge=10, le=1440, description="全局兴趣动机自动归纳间隔（分钟）")
+    require_source_grounding: bool = Field(
+        default=True,
+        description="自动提炼新建会话动机时强制校验 source_excerpt 必须锚定到近期聊天原话，防止模型脑补",
+    )
 
 
 class InjectionConfig(PluginConfigBase):
@@ -155,6 +159,34 @@ class LifecycleConfig(PluginConfigBase):
     )
     default_ttl_hours: int = Field(default=72, ge=1, le=720, description="会话局部动机默认存活小时数")
     global_ttl_hours: int = Field(default=168, ge=1, le=2160, description="全局兴趣动机默认存活小时数")
+    enable_dormant_recall: bool = Field(
+        default=True,
+        description="是否启用沉睡动机关键词重燃（已淡忘动机在聊到相关话题时忽然想起）",
+    )
+    dormant_retention_days: int = Field(
+        default=30,
+        ge=1,
+        le=365,
+        description="已淡忘沉睡动机保留可被关键词重新想起的天数",
+    )
+    recall_revive_intensity: float = Field(
+        default=0.48,
+        ge=0.2,
+        le=0.85,
+        description="忽然想起时短暂恢复活跃的初始强度",
+    )
+    recall_ttl_hours: int = Field(
+        default=24,
+        ge=1,
+        le=168,
+        description="忽然想起后短暂保持活跃的小时数",
+    )
+    recall_cooldown_hours: int = Field(
+        default=12,
+        ge=1,
+        le=168,
+        description="同一条沉睡动机两次被忽然想起的最小冷却小时数",
+    )
 
 
 class LLMConfig(PluginConfigBase):

@@ -2,6 +2,18 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 风格记录变更。
 
+## [1.1.0] - 2026-12-29
+
+### 主要功能
+- 新增「原话锚定」防脑补校验（`extraction.require_source_grounding`，默认开启）：自动提炼新建会话局部动机时，校验 `source_excerpt` 必须锚定到近期 `<chat_log>` 真实发言正文片段，过滤无原文支撑的脑补念头。
+- 新增「遗忘 ≠ 删除，聊到关键词时忽然想起」（`lifecycle.enable_dormant_recall`，默认开启）：衰减或超期/容量淘汰进入 `expired` 的动机作为「已淡忘沉睡」保留；在保留期内同会话（或全局池）再次聊到相关关键词时，无锁命中并温和恢复为短暂活跃态（`proactive_ready=false`），记录 `recalled`（忽然想起）演化日志。
+- Planner 与 Replyer 上下文注入新增独立的「忽然想起」小节并自动与活跃列表去重，保持原有尾部 Item 与确定性 `item_id` 协议不变。
+
+### 细节
+- `models.py`：`STATUS_LABELS["expired"]` 文案调整为「已淡忘沉睡」，新增 `EVENT_TYPE_LABELS["recalled"]` = 「忽然想起」、`Motivation.last_recalled_at` 与 `ExtractionOutcome.rejected_ungrounded`。
+- `store.py`：SQLite 自动迁移补齐 `last_recalled_at` 列，新增不可变沉睡索引快照与容量保护参数 `protected_id`。
+- `config.py` / `_manifest.json`：版本升级至 `1.1.0`，新增 `require_source_grounding` 与沉睡重燃相关配置项。
+
 ## [1.0.1] - 2026-12-28
 
 ### 安全与权限修复

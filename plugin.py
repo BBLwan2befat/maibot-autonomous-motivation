@@ -6,7 +6,7 @@
 """
 
 from datetime import datetime
-from typing import Any, ClassVar, Dict, List, Optional, Tuple, Union, cast
+from typing import Any, ClassVar, Dict, List, Optional, Sequence, Tuple, Union, cast
 
 import asyncio
 import time
@@ -42,6 +42,43 @@ from .scheduler import MotivationScheduler, parse_message_timestamp
 from .store import MotivationStore
 
 PLUGIN_ID = "github.bblwan2befat.autonomous-motivation"
+_RECENT_RECALL_TTL_SECONDS = 600.0
+
+
+def _extract_message_text(message: Dict[str, Any]) -> str:
+    """从序列化 SessionMessage 中提取可读纯文本。"""
+    for field in ("processed_plain_text", "display_message"):
+        value = message.get(field)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return ""
+
+
+def _extract_latest_user_text_from_items(items: Sequence[Dict[str, Any]]) -> str:
+    """纯内存倒序寻找最新一条非本插件注入的用户消息文本。"""
+    for item in reversed(items):
+        if not isinstance(item, dict):
+            continue
+        item_type = str(item.get("item_type") or "")
+        if item_type not in {"UserMessageItem", "MessageItem"}:
+            continue
+        meta = item.get("meta")
+        if isinstance(meta, dict):
+            item_id = str(meta.get("item_id") or "")
+            if item_id.startswith("autonomous_motivation:"):
+                continue
+        parts = item.get("parts")
+        if not isinstance(parts, list):
+            continue
+        texts: List[str] = []
+        for part in parts:
+            if isinstance(part, dict) and part.get("type") == "text":
+                text = part.get("text")
+                if isinstance(text, str) and text.strip():
+                    texts.append(text.strip())
+        if texts:
+            return "\n".join(texts)
+    return ""
 
 
 def _format_timestamp(ts: float) -> str:
@@ -129,6 +166,7 @@ class AutonomousMotivationPlugin(MaiBotPlugin):
         self._background_tasks: set[asyncio.Task[Any]] = set()
         self._webui_job_task: Optional[asyncio.Task[None]] = None
         self._last_job_summary: str = "暂无后台扫描或巡检记录"
+        self._recent_recalls: Dict[str, Dict[str, float]] = {}
         self._bot_name: str = "麦麦"
         self._bot_personality: str = ""
 
@@ -398,6 +436,65 @@ class AutonomousMotivationPlugin(MaiBotPlugin):
             last_message_at=latest_ts,
         )
 
+    def _mark_recent_recall(self, stream_id: str, motivation_id: str, now: float) -> None:
+        bucket = self._recent_recalls.setdefault(stream_id, {})
+        bucket[motivation_id] = now
+
+    def _get_recent_recall_ids(self, stream_id: str, now: float) -> set[str]:
+        bucket = self._recent_recalls.get(stream_id)
+        if not bucket:
+            return set()
+        cutoff = now - _RECENT_RECALL_TTL_SECONDS
+        expired_keys = [mid for mid, ts in bucket.items() if ts < cutoff]
+        for mid in expired_keys:
+            bucket.pop(mid, None)
+        if not bucket:
+            self._recent_recalls.pop(stream_id, None)
+            return set()
+        return set(bucket.keys())
+
+    def _spawn_background_recall(
+        self,
+        *,
+        stream_id: str,
+        motivation: Motivation,
+        matched_terms: List[str],
+        now: float,
+    ) -> None:
+        cfg = self._cfg()
+        store = self._store
+        if store is None:
+            return
+        max_active = (
+            cfg.scope.max_active_global
+            if motivation.scope == "global"
+            else cfg.scope.max_active_per_session
+        )
+
+        async def _runner() -> None:
+            try:
+                recalled = await store.async_recall_motivation(
+                    motivation.id,
+                    revive_intensity=cfg.lifecycle.recall_revive_intensity,
+                    recall_ttl_hours=cfg.lifecycle.recall_ttl_hours,
+                    matched_terms=matched_terms,
+                    max_active=max_active,
+                    now=now,
+                )
+                if recalled is not None:
+                    self.ctx.logger.info(
+                        f"[autonomous_motivation] 忽然想起沉睡动机 ({stream_id}): "
+                        f"{recalled.title} (命中={','.join(matched_terms)})"
+                    )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                self.ctx.logger.warning(f"[autonomous_motivation] 沉睡动机重燃落库失败 ({motivation.id}): {exc}")
+
+        task = asyncio.create_task(_runner(), name=f"motivation_recall_{motivation.id[:8]}")
+        self._background_tasks.add(task)
+        task.add_done_callback(self._background_tasks.discard)
+
     def _spawn_background_extraction(self, stream_id: str, stream_name: str, chat_type: str) -> None:
         if stream_id in self._running_extractions:
             return
@@ -490,6 +587,7 @@ class AutonomousMotivationPlugin(MaiBotPlugin):
             await asyncio.gather(*pending, return_exceptions=True)
         self._background_tasks.clear()
         self._running_extractions.clear()
+        self._recent_recalls.clear()
         self._webui_job_task = None
         if self._store is not None:
             await self._store.async_close()
@@ -538,6 +636,40 @@ class AutonomousMotivationPlugin(MaiBotPlugin):
             now=msg_ts,
         )
         now = time.time()
+        if cfg.lifecycle.enable_dormant_recall:
+            msg_text = _extract_message_text(message)
+            if msg_text:
+                recall_hits = self._store.find_cached_dormant_recall_for_session(
+                    stream_id,
+                    msg_text,
+                    include_global=cfg.scope.enable_global,
+                    retention_days=cfg.lifecycle.dormant_retention_days,
+                    cooldown_hours=cfg.lifecycle.recall_cooldown_hours,
+                    max_items=1,
+                    now=now,
+                )
+                if recall_hits:
+                    hit_item, _, matched_terms = recall_hits[0]
+                    max_active = (
+                        cfg.scope.max_active_global
+                        if hit_item.scope == "global"
+                        else cfg.scope.max_active_per_session
+                    )
+                    recalled = await self._store.async_recall_motivation(
+                        hit_item.id,
+                        revive_intensity=cfg.lifecycle.recall_revive_intensity,
+                        recall_ttl_hours=cfg.lifecycle.recall_ttl_hours,
+                        matched_terms=matched_terms,
+                        max_active=max_active,
+                        now=now,
+                    )
+                    if recalled is not None:
+                        self._mark_recent_recall(stream_id, recalled.id, now)
+                        self.ctx.logger.info(
+                            f"[autonomous_motivation] 忽然想起沉睡动机 ({stream_name}): "
+                            f"{recalled.title} (命中={','.join(matched_terms)})"
+                        )
+
         if (
             activity.pending_message_count >= cfg.extraction.message_threshold
             and (now - activity.last_extracted_at) >= cfg.extraction.min_extract_interval_seconds
@@ -602,6 +734,7 @@ class AutonomousMotivationPlugin(MaiBotPlugin):
         if not self._is_stream_allowed(session_id, chat_type):
             return {"action": "continue"}
 
+        now = time.time()
         session_items, global_items = self._store.get_cached_active_for_session(
             session_id,
             min_intensity=cfg.injection.min_inject_intensity,
@@ -609,7 +742,39 @@ class AutonomousMotivationPlugin(MaiBotPlugin):
             max_global=cfg.injection.max_global_items,
             include_global=cfg.scope.enable_global,
         )
-        block = build_planner_motivation_block(session_items, global_items, stream_name=stream_name)
+        recent_recall_ids = self._get_recent_recall_ids(session_id, now)
+        recalled_items: List[Motivation] = [
+            item for item in (*session_items, *global_items) if item.id in recent_recall_ids
+        ]
+        if cfg.lifecycle.enable_dormant_recall and not recalled_items:
+            latest_text = _extract_latest_user_text_from_items(items)
+            if latest_text:
+                recall_hits = self._store.find_cached_dormant_recall_for_session(
+                    session_id,
+                    latest_text,
+                    include_global=cfg.scope.enable_global,
+                    retention_days=cfg.lifecycle.dormant_retention_days,
+                    cooldown_hours=cfg.lifecycle.recall_cooldown_hours,
+                    max_items=1,
+                    now=now,
+                )
+                if recall_hits:
+                    hit_item, _, matched_terms = recall_hits[0]
+                    recalled_items.append(hit_item)
+                    self._mark_recent_recall(session_id, hit_item.id, now)
+                    self._spawn_background_recall(
+                        stream_id=session_id,
+                        motivation=hit_item,
+                        matched_terms=matched_terms,
+                        now=now,
+                    )
+
+        block = build_planner_motivation_block(
+            session_items,
+            global_items,
+            recalled_motivations=recalled_items,
+            stream_name=stream_name,
+        )
         if not block:
             return {"action": "continue"}
 
@@ -631,6 +796,7 @@ class AutonomousMotivationPlugin(MaiBotPlugin):
         self,
         session_id: str = "",
         extra_prompt: str = "",
+        match_text: str = "",
         **kwargs: Any,
     ) -> Dict[str, Any]:
         cfg = self._cfg()
@@ -646,6 +812,7 @@ class AutonomousMotivationPlugin(MaiBotPlugin):
         if not self._is_stream_allowed(session_id, chat_type):
             return {"action": "continue"}
 
+        now = time.time()
         session_items, global_items = self._store.get_cached_active_for_session(
             session_id,
             min_intensity=cfg.injection.min_inject_intensity,
@@ -653,7 +820,28 @@ class AutonomousMotivationPlugin(MaiBotPlugin):
             max_global=min(cfg.injection.max_global_items, 2),
             include_global=cfg.scope.enable_global,
         )
-        hint = build_replyer_motivation_hint(session_items, global_items)
+        recent_recall_ids = self._get_recent_recall_ids(session_id, now)
+        recalled_items: List[Motivation] = [
+            item for item in (*session_items, *global_items) if item.id in recent_recall_ids
+        ]
+        if cfg.lifecycle.enable_dormant_recall and not recalled_items and match_text.strip():
+            recall_hits = self._store.find_cached_dormant_recall_for_session(
+                session_id,
+                match_text,
+                include_global=cfg.scope.enable_global,
+                retention_days=cfg.lifecycle.dormant_retention_days,
+                cooldown_hours=cfg.lifecycle.recall_cooldown_hours,
+                max_items=1,
+                now=now,
+            )
+            if recall_hits:
+                recalled_items.append(recall_hits[0][0])
+
+        hint = build_replyer_motivation_hint(
+            session_items,
+            global_items,
+            recalled_motivations=recalled_items,
+        )
         if not hint:
             return {"action": "continue"}
 

@@ -1,6 +1,6 @@
 """基于 LLM 的自主动机提炼器与全局兴趣归纳器。"""
 
-from typing import Any, Callable, Dict, List, Optional, Sequence
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import asyncio
 import json
@@ -24,7 +24,104 @@ from .store import MotivationStore
 
 _THINK_TAG_RE = re.compile(r"<think>[\s\S]*?</think>", re.IGNORECASE)
 _JSON_FENCE_RE = re.compile(r"```(?:json)?\s*([\s\S]*?)```", re.IGNORECASE)
+_TIMESTAMP_PREFIX_RE = re.compile(r"^(?:\[[^\]]{1,48}\]\s*)+")
+_SENTENCE_END_CHARS = ("。", "！", "？", "!", "?")
+_ELLIPSIS_SPLIT_RE = re.compile(r"(?:\.{3,}|…+)")
+_GROUNDING_KEEP_RE = re.compile(r"[\u4e00-\u9fff]|[a-z0-9]")
+_OUTER_QUOTES = "「」『』\"\"''“”‘’<>《》()（） \t\r\n"
 _SYNTHESIS_LOOKBACK_SECONDS = 7 * 86400.0
+
+
+def _strip_line_metadata(line: str) -> str:
+    """剥离行首时间戳与发言人前缀，避免靠引用人名/时间绕过原话锚定校验。"""
+    stripped = _TIMESTAMP_PREFIX_RE.sub("", line.strip())
+    if not stripped:
+        return ""
+    head = stripped[:32]
+    colon_idx = -1
+    for sep in ("：", ":"):
+        pos = head.find(sep)
+        if pos != -1 and (colon_idx == -1 or pos < colon_idx):
+            colon_idx = pos
+    if colon_idx > 0:
+        prefix = stripped[:colon_idx]
+        if not any(ch in prefix for ch in _SENTENCE_END_CHARS):
+            body = stripped[colon_idx + 1 :].strip()
+            if body:
+                return body
+    return stripped
+
+
+def _normalize_grounding_text(text: str) -> str:
+    """仅保留中文字符与小写 ASCII 字母数字，消除标点、空格和引号差异。"""
+    cleaned = text.strip().strip(_OUTER_QUOTES)
+    return "".join(_GROUNDING_KEEP_RE.findall(cleaned.lower()))
+
+
+def _char_bigrams(text: str) -> set[str]:
+    if len(text) < 2:
+        return set()
+    return {text[i : i + 2] for i in range(len(text) - 1)}
+
+
+def _contains_in_order(target: str, parts: Sequence[str]) -> bool:
+    pos = 0
+    for part in parts:
+        found = target.find(part, pos)
+        if found == -1:
+            return False
+        pos = found + len(part)
+    return True
+
+
+def verify_source_excerpt(excerpt: str, readable_messages: str) -> bool:
+    """校验 source_excerpt 是否真实锚定到聊天记录正文片段。"""
+    raw_excerpt = excerpt.strip().strip(_OUTER_QUOTES)
+    if not raw_excerpt or not readable_messages.strip():
+        return False
+
+    norm_lines: List[str] = []
+    for raw_line in readable_messages.splitlines():
+        body = _strip_line_metadata(raw_line)
+        norm_line = _normalize_grounding_text(body)
+        if norm_line:
+            norm_lines.append(norm_line)
+    if not norm_lines:
+        return False
+    norm_corpus = "".join(norm_lines)
+
+    # 支持省略号分段引句：各段需满足最小长度并按顺序全部出现在原话中。
+    if _ELLIPSIS_SPLIT_RE.search(raw_excerpt):
+        raw_parts = _ELLIPSIS_SPLIT_RE.split(raw_excerpt)
+        norm_parts = [_normalize_grounding_text(part) for part in raw_parts]
+        norm_parts = [part for part in norm_parts if part]
+        if len(norm_parts) >= 2:
+            if any(len(part) < 2 for part in norm_parts) or sum(len(part) for part in norm_parts) < 4:
+                return False
+            if any(_contains_in_order(line, norm_parts) for line in norm_lines):
+                return True
+            return _contains_in_order(norm_corpus, norm_parts)
+
+    norm_excerpt = _normalize_grounding_text(raw_excerpt)
+    if len(norm_excerpt) < 3:
+        return False
+
+    if any(norm_excerpt in line for line in norm_lines) or norm_excerpt in norm_corpus:
+        return True
+
+    # 对较长引句允许少量语气词或 1 字微差（单行字符 2-gram 覆盖率 >= 0.78）。
+    if len(norm_excerpt) >= 6:
+        excerpt_grams = _char_bigrams(norm_excerpt)
+        if excerpt_grams:
+            for line in norm_lines:
+                if len(line) < 4:
+                    continue
+                line_grams = _char_bigrams(line)
+                overlap = len(excerpt_grams & line_grams) / len(excerpt_grams)
+                if overlap >= 0.78:
+                    return True
+
+    return False
 
 
 def _safe_float(value: Any, default: float, *, low: float, high: float) -> float:
@@ -87,6 +184,7 @@ def build_extraction_prompt(
     session_motivations: Sequence[Motivation],
     global_motivations: Sequence[Motivation],
     allow_global_candidates: bool,
+    require_source_grounding: bool = True,
 ) -> str:
     """构造从单个聊天流提炼自主动机的提示词（含安全边界与数值锚点）。"""
     chat_label = "群聊" if chat_type == "group" else "私聊"
@@ -95,6 +193,13 @@ def build_extraction_prompt(
         "字段：title(<=16字)、content(<=100字)、kind(同上)、trigger_hint、intensity(0.45~0.75)。"
         if allow_global_candidates
         else "4. global_candidates：本轮必须返回空数组 []（严禁将当前会话内容跨会话扩散到全局兴趣池）。"
+    )
+    excerpt_rule = (
+        "source_excerpt(必填：必须是 <chat_log> 中某句真实发言的连续原话片段，4~40 字，原样摘录，"
+        "不可改写、不可总结、不可只填发言人名或时间，也不可替对方脑补未说出口的情绪或想法；"
+        "找不到确切原话支撑的念头不要创建)"
+        if require_source_grounding
+        else "source_excerpt(原文中可核对的简短引句)"
     )
     return (
         f"你是「{bot_name}」的内心动机提炼模块。\n"
@@ -121,7 +226,7 @@ def build_extraction_prompt(
         "【输出规范】\n"
         "1. create：最多 2 条全新的本会话动机。字段：title(<=16字)、content(<=120字，第一人称想法)、"
         "kind(curiosity/social_followup/topic_share/personal_goal/playful_impulse)、"
-        "trigger_hint(适合什么时候提)、source_excerpt(原文中可核对的简短引句)、intensity、urgency、proactive_ready(布尔)。\n"
+        f"trigger_hint(适合什么时候提)、{excerpt_rule}、intensity、urgency、proactive_ready(布尔)。\n"
         "2. reinforce：若新聊天再次触及已有活跃本会话动机，填写：id、intensity_delta(0.05~0.25)、urgency_delta(0.0~0.2)、note、proactive_ready(可选布尔)。\n"
         "3. complete：若某条已有本会话动机在聊天中已被解答或自然结束，填写：id、note。\n"
         f"{global_rule}\n"
@@ -167,11 +272,13 @@ class _PreparedExtractionBatch:
         reinforce_ops: List[Dict[str, Any]],
         create_ops: List[Dict[str, Any]],
         global_ops: List[Dict[str, Any]],
+        rejected_creates: Optional[List[Tuple[str, str]]] = None,
     ) -> None:
         self.complete_ops = complete_ops
         self.reinforce_ops = reinforce_ops
         self.create_ops = create_ops
         self.global_ops = global_ops
+        self.rejected_creates: List[Tuple[str, str]] = rejected_creates if rejected_creates is not None else []
 
 
 def _prepare_extraction_batch(
@@ -179,6 +286,8 @@ def _prepare_extraction_batch(
     *,
     existing_session_ids: set[str],
     allow_global: bool,
+    readable_messages: str = "",
+    require_source_grounding: bool = True,
 ) -> _PreparedExtractionBatch:
     complete_ops: List[Dict[str, Any]] = []
     completed_ids: set[str] = set()
@@ -219,6 +328,7 @@ def _prepare_extraction_batch(
             )
 
     create_ops: List[Dict[str, Any]] = []
+    rejected_creates: List[Tuple[str, str]] = []
     raw_create = payload.get("create")
     if isinstance(raw_create, list):
         for entry in raw_create[:2]:
@@ -227,6 +337,10 @@ def _prepare_extraction_batch(
             title = str(entry.get("title") or "").strip()
             content = str(entry.get("content") or "").strip()
             if not title or not content:
+                continue
+            source_excerpt = str(entry.get("source_excerpt") or "").strip()
+            if require_source_grounding and not verify_source_excerpt(source_excerpt, readable_messages):
+                rejected_creates.append((title, source_excerpt))
                 continue
             kind = str(entry.get("kind") or "curiosity").strip()
             if kind not in KINDS:
@@ -237,7 +351,7 @@ def _prepare_extraction_batch(
                     "content": content,
                     "kind": kind,
                     "trigger_hint": str(entry.get("trigger_hint") or "").strip(),
-                    "source_excerpt": str(entry.get("source_excerpt") or "").strip(),
+                    "source_excerpt": source_excerpt,
                     "intensity": clamp_unit(entry.get("intensity"), 0.55),
                     "urgency": clamp_unit(entry.get("urgency"), 0.35),
                     "proactive_ready": parse_bool_strict(entry.get("proactive_ready"), False),
@@ -272,6 +386,7 @@ def _prepare_extraction_batch(
         reinforce_ops=reinforce_ops,
         create_ops=create_ops,
         global_ops=global_ops,
+        rejected_creates=rejected_creates,
     )
 
 
@@ -405,6 +520,7 @@ class MotivationExtractor:
             session_motivations=session_motivations,
             global_motivations=global_motivations,
             allow_global_candidates=allow_global,
+            require_source_grounding=config.extraction.require_source_grounding,
         )
 
         llm_result = await self._ctx.llm.generate(
@@ -440,8 +556,15 @@ class MotivationExtractor:
             payload,
             existing_session_ids={item.id for item in session_motivations},
             allow_global=latest_allow_global,
+            readable_messages=readable_text,
+            require_source_grounding=latest_config.extraction.require_source_grounding,
         )
-        return await self._store.async_apply_extraction_batch(
+        for rejected_title, rejected_excerpt in batch.rejected_creates:
+            self._ctx.logger.info(
+                f"[autonomous_motivation] 已丢弃未锚定原话的新动机 ({stream_name}): "
+                f"title={rejected_title!r}, source_excerpt={rejected_excerpt!r}"
+            )
+        outcome = await self._store.async_apply_extraction_batch(
             stream_id=stream_id,
             stream_name=stream_name,
             chat_type=chat_type,
@@ -456,6 +579,8 @@ class MotivationExtractor:
             max_active_global=latest_config.scope.max_active_global,
             allow_global=latest_allow_global,
         )
+        outcome.rejected_ungrounded = len(batch.rejected_creates)
+        return outcome
 
     async def synthesize_global_interests(self, *, force: bool = False) -> ExtractionOutcome:
         """汇总近期活跃/刚完成的多会话动机，归纳沉淀到全局兴趣池。"""

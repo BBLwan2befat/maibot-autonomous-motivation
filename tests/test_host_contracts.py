@@ -31,7 +31,7 @@ def test_real_manifest_loader_and_webui_schema_v2() -> None:
     manifest = validator.load_from_plugin_path(PLUGIN_ROOT)
     assert manifest is not None, validator.errors
     assert manifest.id == "github.bblwan2befat.autonomous-motivation"
-    assert manifest.version == "1.0.1"
+    assert manifest.version == "1.1.0"
     assert manifest.license == "GPL-3.0-or-later"
     assert (PLUGIN_ROOT / "LICENSE").is_file()
     assert manifest.capabilities == [
@@ -119,3 +119,55 @@ def test_motivation_command_registers_operator_permission() -> None:
     entry, _ = match
     command_info = ComponentQueryService._build_command_info(entry)
     assert command_info.permission == "operator"
+
+
+def test_planner_recalled_section_preserves_original_tail_and_dedups() -> None:
+    original_tail = UserMessageItem(
+        meta=ContextItemMeta(item_id="tail_2", logical_turn_id=None, timestamp=datetime(2026, 12, 29, 13, 30, 0)),
+        parts=(ContextTextPart("刚聊到露营，请决策下一步。"),),
+    )
+    serialized = serialize_prompt_items([original_tail])
+    recalled = Motivation(
+        id="m_old",
+        scope="session",
+        stream_id="g_camp",
+        stream_name="户外群",
+        chat_type="group",
+        title="露营天幕清单",
+        content="以前惦记着问大家天幕怎么选",
+        kind="curiosity",
+        trigger_hint="聊到露营时",
+        source_excerpt="去湖边露营要带天幕",
+        intensity=0.48,
+        urgency=0.30,
+        proactive_ready=False,
+        status="active",
+        proactive_count=0,
+        mention_count=2,
+        created_at=1000.0,
+        updated_at=2000.0,
+        last_reinforced_at=2000.0,
+        last_proactive_at=0.0,
+        expires_at=90000.0,
+        last_decayed_at=2000.0,
+        last_recalled_at=2000.0,
+    )
+    block = build_planner_motivation_block(
+        [recalled],
+        [],
+        recalled_motivations=[recalled],
+        stream_name="户外群",
+    )
+    assert "忽然想起" in block
+    assert "当前聊天里惦记的事：" not in block
+    assert block.count("露营天幕清单") == 1
+
+    injected = inject_motivation_into_planner_items(serialized, block)
+    restored = deserialize_prompt_items(
+        injected,
+        item_schema_version=CONTEXT_ITEM_SCHEMA_VERSION,
+        mode=ContextProtocolMode.REQUEST_CONTEXT,
+        original_items=[original_tail],
+    )
+    assert restored[0] is original_tail
+    assert restored[1].meta.item_id.startswith("autonomous_motivation:")

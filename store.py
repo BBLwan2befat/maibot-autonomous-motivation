@@ -1,6 +1,7 @@
 """基于 SQLite (WAL) 与无锁不可变内存快照的自主动机持久化存储。"""
 
 from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
 
@@ -28,7 +29,158 @@ from .models import (
 )
 
 _TOKEN_RE = re.compile(r"[\u4e00-\u9fff]{2}|[a-zA-Z0-9]{2,}")
+_CJK_SEGMENT_RE = re.compile(r"[\u4e00-\u9fff]+")
+_ASCII_WORD_RE = re.compile(r"[a-z0-9]{2,}")
+_CJK_PARTICLE_SPLIT_RE = re.compile(r"[的了吗呢吧啊呀哦嘛着过在和跟对给把被很挺太最也都就还又才再去来想要能会是有不没]+")
+_RECALL_KEEP_RE = re.compile(r"[\u4e00-\u9fff]|[a-z0-9]")
 _MAX_EVENT_ROWS = 500
+_MAX_DORMANT_PER_BUCKET = 30
+
+_RECALL_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "今天", "明天", "昨天", "最近", "现在", "时候", "地方", "东西", "大家",
+        "你们", "我们", "他们", "自己", "一下", "有点", "真的", "觉得", "感觉",
+        "应该", "可能", "可以", "什么", "怎么", "为什么", "这个", "那个", "还是",
+        "或者", "因为", "所以", "但是", "不过", "如果", "就是", "不是", "没有",
+        "已经", "还在", "一直", "突然", "其实", "聊聊", "说说", "问问", "看看",
+        "知道", "想起", "记得", "追问", "打听", "关注", "分享", "讨论", "计划",
+        "想法", "事情", "问题", "哈哈", "呵呵", "嗯嗯", "好的", "谢谢", "晚安",
+        "早安", "你好", "在吗", "周末", "晚上", "早上", "下午", "中午", "准备",
+        "打算", "希望", "喜欢", "确实", "大概", "差不多", "好像", "这些", "那些",
+        "这样", "那样", "这里", "那里", "不会", "不能",
+        "the", "and", "for", "that", "this", "with", "have", "from", "just", "like",
+    }
+)
+
+
+@dataclass(slots=True, frozen=True)
+class _RecallTermSet:
+    bigrams: frozenset[str]
+    trigrams: frozenset[str]
+    ascii_words: frozenset[str]
+
+
+@dataclass(slots=True, frozen=True)
+class _DormantIndexEntry:
+    motivation: Motivation
+    clean_title: str
+    title_terms: _RecallTermSet
+    excerpt_terms: _RecallTermSet
+    body_terms: _RecallTermSet
+
+
+def _normalize_recall_text(text: str) -> str:
+    return "".join(_RECALL_KEEP_RE.findall(text.lower()))
+
+
+def _extract_recall_terms(text: str) -> _RecallTermSet:
+    """提取用于沉睡动机重燃的中文 2/3-gram 与英文词项（剔除停用词与助词）。"""
+    lowered = text.lower()
+    ascii_words = {
+        word for word in _ASCII_WORD_RE.findall(lowered) if word not in _RECALL_STOPWORDS
+    }
+    bigrams: set[str] = set()
+    trigrams: set[str] = set()
+    for cjk_run in _CJK_SEGMENT_RE.findall(lowered):
+        for chunk in _CJK_PARTICLE_SPLIT_RE.split(cjk_run):
+            length = len(chunk)
+            if length < 2:
+                continue
+            for idx in range(length - 1):
+                bi = chunk[idx : idx + 2]
+                if bi not in _RECALL_STOPWORDS:
+                    bigrams.add(bi)
+            if length >= 3:
+                for idx in range(length - 2):
+                    tri = chunk[idx : idx + 3]
+                    if tri not in _RECALL_STOPWORDS:
+                        trigrams.add(tri)
+    return _RecallTermSet(
+        bigrams=frozenset(bigrams),
+        trigrams=frozenset(trigrams),
+        ascii_words=frozenset(ascii_words),
+    )
+
+
+def _build_dormant_index_entry(motivation: Motivation) -> _DormantIndexEntry:
+    return _DormantIndexEntry(
+        motivation=motivation,
+        clean_title=_normalize_recall_text(motivation.title),
+        title_terms=_extract_recall_terms(motivation.title),
+        excerpt_terms=_extract_recall_terms(motivation.source_excerpt),
+        body_terms=_extract_recall_terms(f"{motivation.content} {motivation.trigger_hint}"),
+    )
+
+
+def _score_term_field(
+    field_terms: _RecallTermSet,
+    query_terms: _RecallTermSet,
+    *,
+    is_title: bool,
+) -> Tuple[float, List[str]]:
+    min_ascii_len = 2 if is_title else 3
+    tri_matches = sorted(field_terms.trigrams & query_terms.trigrams)
+    ascii_matches = sorted(
+        w for w in (field_terms.ascii_words & query_terms.ascii_words) if len(w) >= min_ascii_len
+    )
+    bi_matches = sorted(field_terms.bigrams & query_terms.bigrams)
+
+    if tri_matches:
+        return min(1.0, 0.55 + 0.15 * len(tri_matches)), tri_matches + ascii_matches + bi_matches
+    if ascii_matches:
+        return min(1.0, 0.55 + 0.15 * len(ascii_matches)), ascii_matches + bi_matches
+    if len(bi_matches) >= 2:
+        return min(0.85, 0.48 + 0.12 * len(bi_matches)), bi_matches
+    if is_title and len(bi_matches) == 1 and len(field_terms.bigrams) <= 3:
+        return 0.50, bi_matches
+    return 0.0, []
+
+
+def score_dormant_recall(entry: _DormantIndexEntry, query_text: str) -> Tuple[float, List[str]]:
+    """计算当前消息与单条沉睡动机之间的关键词重燃相关度与命中词。"""
+    norm_query = _normalize_recall_text(query_text)
+    if len(norm_query) < 2:
+        return 0.0, []
+    query_terms = _extract_recall_terms(query_text)
+
+    if len(entry.clean_title) >= 3 and entry.clean_title in norm_query:
+        title_score = 0.95
+        title_hits = [entry.motivation.title.strip()]
+    else:
+        title_score, title_hits = _score_term_field(entry.title_terms, query_terms, is_title=True)
+
+    excerpt_score, excerpt_hits = _score_term_field(entry.excerpt_terms, query_terms, is_title=False)
+    body_score, body_hits = _score_term_field(entry.body_terms, query_terms, is_title=False)
+
+    weighted = [
+        (title_score * 1.0, title_hits),
+        (excerpt_score * 0.92, excerpt_hits),
+        (body_score * 0.80, body_hits),
+    ]
+    positive_fields = sum(1 for raw_s, _ in weighted if raw_s > 0.0)
+    best_score = max(raw_s for raw_s, _ in weighted)
+    if best_score <= 0.0:
+        return 0.0, []
+
+    if positive_fields >= 2:
+        best_score += 0.08
+    final_score = round(min(1.0, best_score), 4)
+
+    seen: set[str] = set()
+    matched: List[str] = []
+    for _, hits in weighted:
+        for term in hits:
+            if term and term not in seen:
+                seen.add(term)
+                matched.append(term)
+                if len(matched) >= 5:
+                    return final_score, matched
+    return final_score, matched
+
+
+def compute_dormant_recall_score(motivation: Motivation, query_text: str) -> Tuple[float, List[str]]:
+    """便捷纯函数：直接对 Motivation 对象计算沉睡重燃相关度。"""
+    return score_dormant_recall(_build_dormant_index_entry(motivation), query_text)
 
 
 def _normalize_text_for_similarity(text: str) -> str:
@@ -75,6 +227,7 @@ def compute_similarity(title_a: str, content_a: str, title_b: str, content_b: st
 def _row_to_motivation(row: sqlite3.Row) -> Motivation:
     keys = row.keys()
     last_decayed_at = float(row["last_decayed_at"]) if "last_decayed_at" in keys else float(row["last_reinforced_at"])
+    last_recalled_at = float(row["last_recalled_at"]) if "last_recalled_at" in keys else 0.0
     return Motivation(
         id=str(row["id"]),
         scope=str(row["scope"]),
@@ -98,6 +251,7 @@ def _row_to_motivation(row: sqlite3.Row) -> Motivation:
         last_proactive_at=float(row["last_proactive_at"]),
         expires_at=float(row["expires_at"]),
         last_decayed_at=last_decayed_at,
+        last_recalled_at=last_recalled_at,
     )
 
 
@@ -140,6 +294,10 @@ class MotivationStore:
         self._conn: Optional[sqlite3.Connection] = None
         # 原子替换整组不可变元组，读取端无需获取数据库锁。
         self._cache_snapshot: Tuple[Dict[str, Tuple[Motivation, ...]], Tuple[Motivation, ...]] = ({}, ())
+        self._dormant_snapshot: Tuple[
+            Dict[str, Tuple[_DormantIndexEntry, ...]],
+            Tuple[_DormantIndexEntry, ...],
+        ] = ({}, ())
 
     @property
     def db_path(self) -> Path:
@@ -209,6 +367,7 @@ class MotivationStore:
                     last_reinforced_at REAL NOT NULL,
                     last_proactive_at REAL NOT NULL DEFAULT 0,
                     last_decayed_at REAL NOT NULL DEFAULT 0,
+                    last_recalled_at REAL NOT NULL DEFAULT 0,
                     expires_at REAL NOT NULL DEFAULT 0
                 );
                 CREATE INDEX IF NOT EXISTS idx_motivations_scope_status
@@ -254,6 +413,8 @@ class MotivationStore:
             if "last_decayed_at" not in columns:
                 conn.execute("ALTER TABLE motivations ADD COLUMN last_decayed_at REAL NOT NULL DEFAULT 0")
                 conn.execute("UPDATE motivations SET last_decayed_at = last_reinforced_at WHERE last_decayed_at <= 0")
+            if "last_recalled_at" not in columns:
+                conn.execute("ALTER TABLE motivations ADD COLUMN last_recalled_at REAL NOT NULL DEFAULT 0")
             conn.commit()
             self._refresh_cache_locked(conn)
 
@@ -288,6 +449,27 @@ class MotivationStore:
                 by_stream.setdefault(item.stream_id, []).append(item)
         frozen_by_stream = {key: tuple(value) for key, value in by_stream.items()}
         self._cache_snapshot = (frozen_by_stream, tuple(globals_list))
+
+        dormant_rows = conn.execute(
+            """
+            SELECT * FROM motivations
+            WHERE status = 'expired'
+            ORDER BY updated_at DESC
+            """
+        ).fetchall()
+        dormant_by_stream: Dict[str, List[_DormantIndexEntry]] = {}
+        dormant_globals: List[_DormantIndexEntry] = []
+        for row in dormant_rows:
+            item = _row_to_motivation(row)
+            if item.scope == "global":
+                if len(dormant_globals) < _MAX_DORMANT_PER_BUCKET:
+                    dormant_globals.append(_build_dormant_index_entry(item))
+            else:
+                bucket = dormant_by_stream.setdefault(item.stream_id, [])
+                if len(bucket) < _MAX_DORMANT_PER_BUCKET:
+                    bucket.append(_build_dormant_index_entry(item))
+        frozen_dormant_by_stream = {key: tuple(value) for key, value in dormant_by_stream.items()}
+        self._dormant_snapshot = (frozen_dormant_by_stream, tuple(dormant_globals))
 
     def _record_event_locked(
         self,
@@ -339,6 +521,46 @@ class MotivationStore:
             else []
         )
         return session_items, global_items
+
+    def find_cached_dormant_recall_for_session(
+        self,
+        stream_id: str,
+        query_text: str,
+        *,
+        include_global: bool = True,
+        retention_days: int = 30,
+        cooldown_hours: int = 12,
+        min_score: float = 0.45,
+        max_items: int = 1,
+        now: Optional[float] = None,
+    ) -> List[Tuple[Motivation, float, List[str]]]:
+        """无锁检索当前会话（及可选全局池）中因关键词被重新勾起的沉睡动机。"""
+        if not stream_id or not query_text.strip() or max_items <= 0:
+            return []
+        ts = time.time() if now is None else float(now)
+        min_updated_at = ts - max(int(retention_days), 1) * 86400.0
+        cooldown_sec = max(int(cooldown_hours), 1) * 3600.0
+
+        dormant_by_stream, dormant_globals = self._dormant_snapshot
+        candidates: List[_DormantIndexEntry] = list(dormant_by_stream.get(stream_id, ()))
+        if include_global:
+            candidates.extend(dormant_globals)
+        if not candidates:
+            return []
+
+        hits: List[Tuple[float, float, Motivation, List[str]]] = []
+        for entry in candidates:
+            item = entry.motivation
+            if item.updated_at < min_updated_at:
+                continue
+            if item.last_recalled_at > 0 and (ts - item.last_recalled_at) < cooldown_sec:
+                continue
+            score, matched_terms = score_dormant_recall(entry, query_text)
+            if score >= min_score:
+                hits.append((score, item.updated_at, item, matched_terms))
+
+        hits.sort(key=lambda pair: (pair[0], pair[1]), reverse=True)
+        return [(item, score, matched_terms) for score, _, item, matched_terms in hits[:max_items]]
 
     def _get_meta_locked(self, conn: sqlite3.Connection, key: str, default: str = "") -> str:
         row = conn.execute("SELECT value FROM meta_state WHERE key = ?", (key,)).fetchone()
@@ -459,8 +681,8 @@ class MotivationStore:
                 id, scope, stream_id, stream_name, chat_type, title, content, kind,
                 trigger_hint, source_excerpt, intensity, urgency, proactive_ready,
                 status, proactive_count, mention_count, created_at, updated_at,
-                last_reinforced_at, last_proactive_at, last_decayed_at, expires_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', 0, 1, ?, ?, ?, 0, ?, ?)
+                last_reinforced_at, last_proactive_at, last_decayed_at, last_recalled_at, expires_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', 0, 1, ?, ?, ?, 0, ?, 0, ?)
             """,
             (
                 motivation_id,
@@ -560,6 +782,7 @@ class MotivationStore:
         stream_id: str,
         max_active: int,
         now: float,
+        protected_id: str = "",
     ) -> int:
         if max_active < 1:
             return 0
@@ -580,7 +803,11 @@ class MotivationStore:
                 """,
                 (stream_id,),
             ).fetchall()
-        overflow = rows[max_active:]
+        if len(rows) <= max_active:
+            return 0
+        overflow_count = len(rows) - max_active
+        candidates = [row for row in reversed(rows) if str(row["id"]) != protected_id]
+        overflow = candidates[:overflow_count]
         for row in overflow:
             conn.execute(
                 "UPDATE motivations SET status = 'expired', updated_at = ? WHERE id = ?",
@@ -593,7 +820,7 @@ class MotivationStore:
                 event_type="expired",
                 actor="system",
                 stream_name=str(row["stream_name"]),
-                detail="超出活跃容量上限，已自动归档为过期",
+                detail="超出活跃容量上限，已淡忘沉睡",
                 now=now,
             )
         return len(overflow)
@@ -992,6 +1219,84 @@ class MotivationStore:
                 conn.commit()
                 self._refresh_cache_locked(conn)
             return updated
+
+    def recall_motivation_sync(
+        self,
+        motivation_id: str,
+        *,
+        revive_intensity: float = 0.48,
+        recall_ttl_hours: int = 24,
+        matched_terms: Sequence[str] = (),
+        max_active: int = 5,
+        now: Optional[float] = None,
+    ) -> Optional[Motivation]:
+        """温和重燃一条已淡忘沉睡（expired）的动机回短暂活跃态，绝不唤醒 paused/completed/dismissed。"""
+        ts = time.time() if now is None else float(now)
+        with self._operation() as conn:
+            row = conn.execute("SELECT * FROM motivations WHERE id = ?", (motivation_id,)).fetchone()
+            if row is None:
+                return None
+            existing = _row_to_motivation(row)
+            if existing.status != "expired":
+                return None
+
+            new_intensity = max(existing.intensity, clamp_unit(revive_intensity, 0.48))
+            new_urgency = min(existing.urgency, 0.35)
+            new_expires_at = ts + max(int(recall_ttl_hours), 1) * 3600.0
+            conn.execute(
+                """
+                UPDATE motivations
+                SET status = 'active',
+                    intensity = ?,
+                    urgency = ?,
+                    proactive_ready = 0,
+                    mention_count = mention_count + 1,
+                    updated_at = ?,
+                    last_reinforced_at = ?,
+                    last_decayed_at = ?,
+                    last_recalled_at = ?,
+                    expires_at = ?
+                WHERE id = ?
+                """,
+                (
+                    new_intensity,
+                    new_urgency,
+                    ts,
+                    ts,
+                    ts,
+                    ts,
+                    new_expires_at,
+                    motivation_id,
+                ),
+            )
+            terms_text = "、".join(term for term in matched_terms[:5] if term)
+            detail = (
+                f"聊到关键词{'「' + terms_text + '」' if terms_text else ''}忽然想起，"
+                f"温和恢复至 {int(round(new_intensity * 100))}%"
+            )
+            self._record_event_locked(
+                conn,
+                motivation_id=existing.id,
+                motivation_title=existing.title,
+                event_type="recalled",
+                actor="system",
+                stream_name=existing.stream_name,
+                detail=detail,
+                now=ts,
+            )
+            self._enforce_capacity_locked(
+                conn,
+                scope=existing.scope,
+                stream_id=existing.stream_id,
+                max_active=max_active,
+                now=ts,
+                protected_id=motivation_id,
+            )
+            conn.commit()
+            self._refresh_cache_locked(conn)
+            updated = conn.execute("SELECT * FROM motivations WHERE id = ?", (motivation_id,)).fetchone()
+            assert updated is not None
+            return _row_to_motivation(updated)
 
     def set_all_paused_sync(self, *, paused: bool, stream_id: str = "", actor: str = "user") -> int:
         ts = time.time()
@@ -1559,6 +1864,9 @@ class MotivationStore:
 
     async def async_set_status(self, motivation_id: str, status: str, **kwargs: Any) -> Optional[Motivation]:
         return await asyncio.to_thread(self.set_status_sync, motivation_id, status, **kwargs)
+
+    async def async_recall_motivation(self, motivation_id: str, **kwargs: Any) -> Optional[Motivation]:
+        return await asyncio.to_thread(self.recall_motivation_sync, motivation_id, **kwargs)
 
     async def async_set_all_paused(self, *, paused: bool, stream_id: str = "", actor: str = "user") -> int:
         return await asyncio.to_thread(self.set_all_paused_sync, paused=paused, stream_id=stream_id, actor=actor)
